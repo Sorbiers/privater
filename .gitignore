@@ -1,0 +1,13 @@
+/local
+/target
+/target-*
+/frontend/node_modules
+/frontend/dist
+/frontend/*.tsbuildinfo
+/frontend/vite.config.js
+/frontend/vite.config.d.ts
+/*.exe
+*.partial
+*.backup
+*.enc
+!.gitkeep

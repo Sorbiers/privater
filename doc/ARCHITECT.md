@@ -1,0 +1,115 @@
+# Privater architecture
+
+This document describes Privater 3.0.0 as implemented.
+
+## System overview
+
+Privater is one Rust process with an embedded React application. The CLI receives a security-root folder, derives a session master key after unlock, indexes the active folder, and exposes an authenticated HTTP API. The browser handles presentation only; it never receives the passphrase, salt, or encryption key.
+
+```mermaid
+flowchart LR
+    CLI["Rust CLI"] --> API["Axum API"]
+    API --> IDX["Session index and thumbnail cache"]
+    API --> FS["Active folder"]
+    WEB["Embedded React UI"] -->|"Bearer-authenticated HTTP"| API
+    FS --> ENC["Self-contained .enc containers"]
+    FS --> PLAIN["Ordinary files"]
+```
+
+## Components
+
+- `src/main.rs`: CLI, HTTP server, authentication, indexing, thumbnails, file operations, text API, and embedded frontend.
+- `src/container.rs`: container parsing, key derivation, authenticated metadata, and chunk encryption/decryption.
+- `src/bin/encrypt_files.rs` and `decrypt_files.rs`: batch command-line tools.
+- `frontend/src/main.tsx`: gallery, navigation, uploads, downloads, moves, lightbox, and file actions.
+- `frontend/src/TextEditor.tsx`: Markdown editor/preview and native UTF-8 text editor with JSON validation.
+
+Vite builds `frontend/dist`; `rust-embed` includes those assets in `privater.exe`.
+
+## Runtime state
+
+`AppState` holds:
+
+- immutable canonical security-root folder;
+- mutable active folder constrained below that root;
+- read-only and filename-hiding options;
+- a random process bearer token;
+- the startup salt in zeroizing memory;
+- an optional zeroizing 32-byte master key while unlocked;
+- a session-only map of file IDs to metadata, physical paths, encryption state, and optional thumbnails.
+
+Locking removes the master key and clears the cache. Restarting invalidates the bearer token. No key, verifier, manifest, database, or cache file is written.
+
+## Authentication and network model
+
+At startup, the server generates a random 64-character token and opens a bootstrap URL containing it. The frontend moves the token to `sessionStorage`, removes it from the visible URL, and sends it as a Bearer credential. Each API handler checks it.
+
+The default bind address is loopback. A non-loopback `--address` deliberately exposes the HTTP service to the LAN and produces a warning. TLS, centralized origin/host validation, rate limiting, and a multi-user authorization model are not implemented; LAN mode is therefore restricted to trusted networks.
+
+## Unlock and key derivation
+
+The user supplies a startup salt and enters a passphrase. Argon2id derives one 32-byte session master key from both values. The passphrase is discarded after derivation. A wrong passphrase, wrong salt, unsupported container, or damaged ciphertext produces an authentication failure for that individual container; it does not block access to other files.
+
+The startup salt is not stored. Recovery requires the container, compatible software, the identical passphrase, and identical salt.
+
+## Container format
+
+Each `.enc` file is independently portable and contains:
+
+1. magic bytes and a length-prefixed JSON header;
+2. random file ID and nonce seed;
+3. authenticated encrypted metadata;
+4. independently authenticated content chunks.
+
+HKDF-SHA-256 derives per-file metadata and content keys from the session master key and random file ID. XChaCha20-Poly1305 encrypts metadata and content. Header bytes and chunk indexes are authenticated as associated data. Metadata contains the original filename, MIME type, plaintext length, import timestamp, and optional JPEG thumbnail.
+
+The application supports one current pre-production container version; legacy formats are not retained.
+
+## Mixed-file index
+
+The indexer processes regular files in the active folder except `.privater-*` temporary/backup artifacts:
+
+- `.enc` files are authenticated and indexed from encrypted metadata;
+- ordinary files use filesystem metadata, MIME guessing, and direct image-thumbnail generation;
+- failed `.enc` files remain visible with physical size/name and an error state.
+
+An opaque API ID is SHA-256 of the physical filename. Renaming or toggling encryption changes the ID. Indexing and thumbnail work runs in a bounded Rayon pool of up to four threads. The cache exists only for the session and is rebuilt on unlock, refresh, folder changes, and encryption-state changes.
+
+## File operations
+
+- Uploads arrive as multipart plaintext, are encrypted in memory, written to a hidden partial file, and renamed into place.
+- Rename and overwrite conflict modes are decided once per upload batch.
+- Downloads decrypt containers in memory; ordinary files are read directly.
+- Multiple downloads are assembled into an in-memory ZIP.
+- Delete permanently removes physical files and updates the cache.
+- Move resolves a canonical destination below the CLI root and never overwrites an existing file.
+- Encrypt converts an ordinary file into a self-contained container, respecting hashed-name mode.
+- Decrypt authenticates a container and restores its internal original filename.
+- Encryption/decryption refuses destination collisions and removes the source only after writing the destination successfully.
+
+## Text editing
+
+UTF-8 `.md`, `.json`, `.toml`, and `.txt` files up to 5 MiB can be opened. Markdown uses `@uiw/react-md-editor/nohighlight`; rendered output passes through `rehype-sanitize`. JSON/TOML/TXT use a full-height native textarea. JSON is validated live and again at the Rust trust boundary.
+
+Plain saves use same-directory partial/backup replacement. Encrypted saves decrypt in memory, update metadata, re-encrypt in memory, and atomically replace the container. Plaintext temporary files are not intentionally created for encrypted edits.
+
+## Frontend behavior
+
+The React UI provides responsive page and thumbnail sizing, automatic viewport-based page size, debounced filtering, sorting, keyboard selection, upload progress, clickable pagination, refresh status, subfolder selection, batch actions, encrypted badges, and an image lightbox that transitions from thumbnail/loading state to full content.
+
+Browser object URLs are revoked during cleanup. Decrypted responses use `Cache-Control: no-store`, but the operating system/browser may still persist downloads outside Privater's control.
+
+## Security boundaries and known limitations
+
+- The format and implementation have not received independent review.
+- Same-user malware, debugging, swap, crash dumps, and a compromised operating system are outside the protection boundary.
+- LAN traffic is plaintext HTTP.
+- Upload, content, and ZIP paths can buffer complete files and are unsuitable for arbitrarily large data.
+- Deletes are permanent and have no application trash/undo.
+- Deterministic hidden filenames conceal casual viewing but permit guessing common filenames and reveal equality.
+- The application does not lock a vault against a second Privater process.
+- No automatic inactivity lock is implemented.
+
+## Build and verification
+
+`build.bat` installs frontend dependencies, runs the TypeScript/Vite production build, builds optimized Rust binaries, and publishes all three executables. Cryptographic tests cover round trips, randomized ciphertext, credential requirements, tamper detection, and deterministic hidden filename behavior.

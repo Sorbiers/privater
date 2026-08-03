@@ -1,0 +1,21 @@
+.decrypt-failed {
+  background: #160b0d;
+}
+
+.failed-file-icon {
+  display: grid;
+  place-items: center;
+  width: 88px;
+  height: 108px;
+  border: 2px solid #e34f5f;
+  border-radius: 7px;
+  color: #ff7482;
+  background: #3a1117;
+  font-size: 54px;
+  font-weight: 900;
+}
+
+.decrypt-failed + .meta strong,
+.decrypt-failed + .meta small {
+  color: #ff8d98;
+}
