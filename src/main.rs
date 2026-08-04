@@ -19,6 +19,7 @@ use axum::{
 use clap::Parser;
 use image::ImageFormat;
 use privater::container::{self, Metadata};
+use privater::video::cached_video_previews;
 use rand::{distr::Alphanumeric, Rng};
 use rayon::prelude::*;
 use rust_embed::Embed;
@@ -73,6 +74,7 @@ struct CachedEntry {
     path: PathBuf,
     item: FileItem,
     thumbnail_jpeg: Option<Vec<u8>>,
+    contact_sheet_jpeg: Option<Vec<u8>>,
     encrypted: bool,
 }
 
@@ -103,6 +105,7 @@ struct FileItem {
     size: u64,
     imported_ms: u64,
     has_thumbnail: bool,
+    has_contact_sheet: bool,
     decryption_failed: bool,
     encrypted: bool,
 }
@@ -238,6 +241,7 @@ async fn main() -> Result<()> {
         .route("/api/files/delete", post(delete_many))
         .route("/api/files/move", post(move_many))
         .route("/api/files/{id}/thumbnail", get(thumbnail))
+        .route("/api/files/{id}/contact-sheet", get(contact_sheet))
         .route("/api/files/{id}/content", get(content))
         .route("/api/files/{id}/download", get(download_one))
         .route("/api/files/{id}/text", get(text_get).put(text_put))
@@ -363,13 +367,24 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                     let mime = mime_guess::from_path(path)
                         .first_or_octet_stream()
                         .to_string();
+                    let video_previews = if mime.starts_with("video/") {
+                        path.parent().and_then(|folder| {
+                            cached_video_previews(path, &folder.join(".privater-cache"))
+                        })
+                    } else {
+                        None
+                    };
                     let thumbnail_jpeg = if mime.starts_with("image/") {
                         std::fs::read(path)
                             .ok()
                             .and_then(|bytes| make_thumbnail(&bytes))
                     } else {
-                        None
+                        video_previews
+                            .as_ref()
+                            .map(|preview| preview.thumbnail_jpeg.clone())
                     };
+                    let contact_sheet_jpeg =
+                        video_previews.map(|preview| preview.contact_sheet_jpeg);
                     return (
                         id.clone(),
                         CachedEntry {
@@ -382,10 +397,12 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                                 size,
                                 imported_ms,
                                 has_thumbnail: thumbnail_jpeg.is_some(),
+                                has_contact_sheet: contact_sheet_jpeg.is_some(),
                                 decryption_failed: false,
                                 encrypted: false,
                             },
                             thumbnail_jpeg,
+                            contact_sheet_jpeg,
                             encrypted: false,
                         },
                     );
@@ -393,7 +410,7 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                 let metadata = std::fs::read(path)
                     .ok()
                     .and_then(|bytes| container::decrypt_metadata(root, &bytes).ok());
-                let (item, thumbnail_jpeg) = if let Some(metadata) = metadata {
+                let (item, thumbnail_jpeg, contact_sheet_jpeg) = if let Some(metadata) = metadata {
                     (
                         FileItem {
                             id: id.clone(),
@@ -407,10 +424,12 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                             size: metadata.size,
                             imported_ms: metadata.imported_ms,
                             has_thumbnail: metadata.thumbnail_jpeg.is_some(),
+                            has_contact_sheet: metadata.contact_sheet_jpeg.is_some(),
                             decryption_failed: false,
                             encrypted: true,
                         },
                         metadata.thumbnail_jpeg,
+                        metadata.contact_sheet_jpeg,
                     )
                 } else {
                     let file_metadata = std::fs::metadata(path).ok();
@@ -436,9 +455,11 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                             size: file_metadata.map_or(0, |value| value.len()),
                             imported_ms,
                             has_thumbnail: false,
+                            has_contact_sheet: false,
                             decryption_failed: true,
                             encrypted: true,
                         },
+                        None,
                         None,
                     )
                 };
@@ -448,6 +469,7 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                         path: path.clone(),
                         item,
                         thumbnail_jpeg,
+                        contact_sheet_jpeg,
                         encrypted: true,
                     },
                 )
@@ -732,7 +754,31 @@ async fn upload(
     };
     let folder = state.active_folder.read().await.clone();
     let mut count = 0usize;
+    let mut video_thumbnails: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut video_contact_sheets: HashMap<String, Vec<u8>> = HashMap::new();
     while let Ok(Some(field)) = multipart.next_field().await {
+        if matches!(
+            field.name(),
+            Some("video_thumbnail" | "video_contact_sheet")
+        ) {
+            let kind = field.name().unwrap_or_default().to_owned();
+            let filename = safe_name(field.file_name().unwrap_or("file"));
+            if let Ok(bytes) = field.bytes().await {
+                let limit = if kind == "video_thumbnail" {
+                    256 * 1024
+                } else {
+                    1024 * 1024
+                };
+                if bytes.len() <= limit && image::load_from_memory(&bytes).is_ok() {
+                    if kind == "video_thumbnail" {
+                        video_thumbnails.insert(filename, bytes.to_vec());
+                    } else {
+                        video_contact_sheets.insert(filename, bytes.to_vec());
+                    }
+                }
+            }
+            continue;
+        }
         if field.name() != Some("files") {
             continue;
         }
@@ -758,6 +804,13 @@ async fn upload(
                 .as_millis() as u64,
             thumbnail_jpeg: if mime.starts_with("image/") {
                 make_thumbnail(&data)
+            } else if mime.starts_with("video/") {
+                video_thumbnails.remove(&requested_name)
+            } else {
+                None
+            },
+            contact_sheet_jpeg: if mime.starts_with("video/") {
+                video_contact_sheets.remove(&requested_name)
             } else {
                 None
             },
@@ -815,6 +868,7 @@ async fn upload(
             size: meta.size,
             imported_ms: meta.imported_ms,
             has_thumbnail: meta.thumbnail_jpeg.is_some(),
+            has_contact_sheet: meta.contact_sheet_jpeg.is_some(),
             decryption_failed: false,
             encrypted: true,
         };
@@ -824,6 +878,7 @@ async fn upload(
                 path: path.clone(),
                 item,
                 thumbnail_jpeg: meta.thumbnail_jpeg.clone(),
+                contact_sheet_jpeg: meta.contact_sheet_jpeg.clone(),
                 encrypted: true,
             },
         );
@@ -889,6 +944,7 @@ async fn decrypted(state: &AppState, id: &str) -> Result<(Metadata, Vec<u8>)> {
                 size: entry.item.size,
                 imported_ms: entry.item.imported_ms,
                 thumbnail_jpeg: entry.thumbnail_jpeg,
+                contact_sheet_jpeg: entry.contact_sheet_jpeg,
             },
             bytes,
         ))
@@ -1007,6 +1063,7 @@ async fn text_put(
             Ok((mut metadata, _)) => {
                 metadata.size = bytes.len() as u64;
                 metadata.thumbnail_jpeg = None;
+                metadata.contact_sheet_jpeg = None;
                 container::encrypt(&root, &metadata, bytes)
                     .and_then(|encrypted| atomic_replace(&entry.path, &encrypted))
             }
@@ -1028,6 +1085,7 @@ async fn text_put(
         cached.item.size = bytes.len() as u64;
         cached.item.has_thumbnail = false;
         cached.thumbnail_jpeg = None;
+        cached.contact_sheet_jpeg = None;
     }
     info!(file = %entry.path.display(), bytes = bytes.len(), encrypted = entry.encrypted, "text file saved");
     StatusCode::NO_CONTENT.into_response()
@@ -1077,6 +1135,7 @@ async fn transform_file(
                 size: bytes.len() as u64,
                 imported_ms: entry.item.imported_ms,
                 thumbnail_jpeg: entry.thumbnail_jpeg.clone(),
+                contact_sheet_jpeg: entry.contact_sheet_jpeg.clone(),
             };
             let destination = storage_path(folder, &metadata.filename, state.hide_filenames);
             anyhow::ensure!(!destination.exists(), "destination already exists");
@@ -1144,6 +1203,23 @@ async fn thumbnail(
         .await
         .get(&id)
         .and_then(|entry| entry.thumbnail_jpeg.clone())
+        .map(|bytes| bytes_response(bytes, "image/jpeg", None))
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+async fn contact_sheet(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return unauthorized();
+    }
+    state
+        .cache
+        .read()
+        .await
+        .get(&id)
+        .and_then(|entry| entry.contact_sheet_jpeg.clone())
         .map(|bytes| bytes_response(bytes, "image/jpeg", None))
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
@@ -1384,6 +1460,7 @@ async fn download_many(
                         size: raw.len() as u64,
                         imported_ms: 0,
                         thumbnail_jpeg: None,
+                        contact_sheet_jpeg: None,
                     },
                     raw,
                 )

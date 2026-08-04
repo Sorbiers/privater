@@ -10,4 +10,5 @@
 *.partial
 *.backup
 *.enc
+**/.privater-cache/
 !.gitkeep

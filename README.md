@@ -16,6 +16,8 @@ Privater 3.0.0 is a local-first file gallery launched from a command line. It di
 - Single and ZIP downloads, deletion, subfolder switching, and file moves
 - Markdown source/live preview and UTF-8 editing for Markdown, JSON, TOML, and text files
 - JSON validation in the browser and backend
+- Video gallery thumbnails and 4×4 contact sheets, generated in-browser during upload
+- Optional FFmpeg/FFprobe previews for ordinary videos and batch CLI encryption
 - Batch `encrypt_files` and `decrypt_files` commands
 
 ## Requirements
@@ -55,6 +57,8 @@ The app binds to `127.0.0.1` and selects an available port by default. Useful op
 ```
 
 The salt is not secret, but the identical salt and passphrase are required to decrypt containers. Neither is stored by Privater.
+
+Video preview generation is optional. Web uploads use browser video decoding and silently fall back to a video icon for unsupported codecs. If `ffmpeg` and `ffprobe` are available in `PATH`, ordinary videos and `encrypt_files` also receive previews. Ordinary-file previews are disposable under `.privater-cache`; encrypted previews are embedded and authenticated in the `.enc` metadata.
 
 See [CLI documentation](doc/CLI.md), [API documentation](doc/API.md), and [architecture](doc/ARCHITECT.md).
 

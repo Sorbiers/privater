@@ -73,6 +73,7 @@ Response:
     "size": 12345,
     "importedMs": 1785750000000,
     "hasThumbnail": true,
+    "hasContactSheet": false,
     "decryptionFailed": false,
     "encrypted": true
   }],
@@ -89,6 +90,10 @@ Ordinary files and `.enc` containers share this model. `storageFilename` is the 
 ### `GET /api/files/{id}/thumbnail`
 
 Returns JPEG thumbnail bytes. Encrypted thumbnails are authenticated/decrypted from metadata; ordinary image thumbnails are generated during indexing.
+
+### `GET /api/files/{id}/contact-sheet`
+
+Returns an embedded or cached JPEG 4×4 video contact sheet. Returns `404` when preview generation was unavailable or unsupported. It never decrypts or returns the original video content.
 
 ### `GET /api/files/{id}/content`
 

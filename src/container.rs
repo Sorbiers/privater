@@ -19,7 +19,7 @@ const ITERATIONS: u32 = 3;
 const LANES: u32 = 1;
 const CHUNK: usize = 4 * 1024 * 1024;
 const MAX_HEADER: usize = 64 * 1024;
-const MAX_META: usize = 2 * 1024 * 1024;
+const MAX_META: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Metadata {
@@ -28,6 +28,8 @@ pub struct Metadata {
     pub size: u64,
     pub imported_ms: u64,
     pub thumbnail_jpeg: Option<Vec<u8>>,
+    #[serde(default)]
+    pub contact_sheet_jpeg: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -244,6 +246,7 @@ mod tests {
             size: 5,
             imported_ms: 1,
             thumbnail_jpeg: None,
+            contact_sheet_jpeg: None,
         }
     }
 

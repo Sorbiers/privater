@@ -10,6 +10,7 @@ use clap::{Parser, ValueEnum};
 use glob::glob;
 use image::ImageFormat;
 use privater::container::{self, Metadata};
+use privater::video::cached_video_previews;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -144,6 +145,11 @@ fn encrypt_one(
     let mime = mime_guess::from_path(&resolved_name)
         .first_or_octet_stream()
         .to_string();
+    let video_previews = if mime.starts_with("video/") {
+        cached_video_previews(source, &std::env::temp_dir().join("privater-video-cache"))
+    } else {
+        None
+    };
     let metadata = Metadata {
         filename: resolved_name,
         mime: mime.clone(),
@@ -155,8 +161,11 @@ fn encrypt_one(
         thumbnail_jpeg: if mime.starts_with("image/") {
             thumbnail(&plaintext)
         } else {
-            None
+            video_previews
+                .as_ref()
+                .map(|preview| preview.thumbnail_jpeg.clone())
         },
+        contact_sheet_jpeg: video_previews.map(|preview| preview.contact_sheet_jpeg),
     };
     let encrypted = container::encrypt(root, &metadata, &plaintext)?;
     commit(

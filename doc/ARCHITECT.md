@@ -61,7 +61,7 @@ Each `.enc` file is independently portable and contains:
 3. authenticated encrypted metadata;
 4. independently authenticated content chunks.
 
-HKDF-SHA-256 derives per-file metadata and content keys from the session master key and random file ID. XChaCha20-Poly1305 encrypts metadata and content. Header bytes and chunk indexes are authenticated as associated data. Metadata contains the original filename, MIME type, plaintext length, import timestamp, and optional JPEG thumbnail.
+HKDF-SHA-256 derives per-file metadata and content keys from the session master key and random file ID. XChaCha20-Poly1305 encrypts metadata and content. Header bytes and chunk indexes are authenticated as associated data. Metadata contains the original filename, MIME type, plaintext length, import timestamp, optional JPEG thumbnail, and optional video contact sheet. Adding the contact-sheet JSON field does not change the cryptographic/chunk layout.
 
 The application supports one current pre-production container version; legacy formats are not retained.
 
@@ -70,7 +70,7 @@ The application supports one current pre-production container version; legacy fo
 The indexer processes regular files in the active folder except `.privater-*` temporary/backup artifacts:
 
 - `.enc` files are authenticated and indexed from encrypted metadata;
-- ordinary files use filesystem metadata, MIME guessing, and direct image-thumbnail generation;
+- ordinary files use filesystem metadata, MIME guessing, direct image thumbnails, and optional FFmpeg video previews cached under `.privater-cache`;
 - failed `.enc` files remain visible with physical size/name and an error state.
 
 An opaque API ID is SHA-256 of the physical filename. Renaming or toggling encryption changes the ID. Indexing and thumbnail work runs in a bounded Rayon pool of up to four threads. The cache exists only for the session and is rebuilt on unlock, refresh, folder changes, and encryption-state changes.
@@ -96,6 +96,8 @@ Plain saves use same-directory partial/backup replacement. Encrypted saves decry
 ## Frontend behavior
 
 The React UI provides responsive page and thumbnail sizing, automatic viewport-based page size, debounced filtering, sorting, keyboard selection, upload progress, clickable pagination, refresh status, subfolder selection, batch actions, encrypted badges, and an image lightbox that transitions from thumbnail/loading state to full content.
+
+For video uploads, the browser seeks to 16 evenly distributed frames, draws a 4×4 JPEG contact sheet and representative thumbnail using canvas, and sends both before the original multipart file. Decode or timeout failures are ignored and leave the normal video icon. Encrypted previews live inside authenticated metadata. Ordinary videos use FFmpeg/FFprobe only when both commands are available; their hashed cache files are disposable and invalidated by path, size, or modification time.
 
 Browser object URLs are revoked during cleanup. Decrypted responses use `Cache-Control: no-store`, but the operating system/browser may still persist downloads outside Privater's control.
 

@@ -7,7 +7,7 @@ import "./action-menu.css";
 import { TextDocument, TextEditor } from "./TextEditor";
 
 type Status = { locked: boolean; readOnly: boolean; vaultName: string };
-type Item = { id: string; filename: string; storageFilename: string; mime: string; size: number; importedMs: number; hasThumbnail: boolean; decryptionFailed: boolean; encrypted: boolean };
+type Item = { id: string; filename: string; storageFilename: string; mime: string; size: number; importedMs: number; hasThumbnail: boolean; hasContactSheet: boolean; decryptionFailed: boolean; encrypted: boolean };
 type Page = { items: Item[]; page: number; pageSize: number; total: number };
 type ThumbnailSize = "S" | "M" | "L" | "XL" | "XXL";
 type PageSizeMode = "auto" | 5 | 10 | 20 | 40 | 50;
@@ -107,7 +107,7 @@ function App() {
     return () => clearTimeout(timer);
   }, [filterText]);
 
-  const images = useMemo(() => pageData.items.filter((item) => item.mime.startsWith("image/")), [pageData.items]);
+  const visuals = useMemo(() => pageData.items.filter((item) => item.mime.startsWith("image/") || item.hasContactSheet), [pageData.items]);
   const totalPages = Math.max(1, Math.ceil(pageData.total / pageData.pageSize));
   const pageNumbers = useMemo(() => {
     const values = new Set([1, totalPages, page - 2, page - 1, page, page + 1, page + 2]);
@@ -124,8 +124,8 @@ function App() {
     const onKey = (event: KeyboardEvent) => {
       if (lightbox !== null) {
         if (event.key === "Escape") setLightbox(null);
-        if (event.key === "ArrowRight" && images.length) setLightbox((lightbox + 1) % images.length);
-        if (event.key === "ArrowLeft" && images.length) setLightbox((lightbox - 1 + images.length) % images.length);
+        if (event.key === "ArrowRight" && visuals.length) setLightbox((lightbox + 1) % visuals.length);
+        if (event.key === "ArrowLeft" && visuals.length) setLightbox((lightbox - 1 + visuals.length) % visuals.length);
         return;
       }
       if (isTyping(event.target) || !pageData.items.length) return;
@@ -146,7 +146,7 @@ function App() {
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [cursor, images.length, lightbox, pageData.items, toggle]);
+  }, [cursor, visuals.length, lightbox, pageData.items, toggle]);
 
   const unlock = async () => {
     setBusy(true); setError("");
@@ -164,7 +164,17 @@ function App() {
       const check = await api("/api/files/conflicts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ filenames: fileArray.map((file) => file.name) }) });
       const { conflicts } = await check.json() as { conflicts: string[] };
       const policy: ConflictPolicy = conflicts.length ? await new Promise((resolve) => setConflictPrompt({ names: conflicts, resolve })) : "rename";
-      const body = new FormData(); fileArray.forEach((file) => body.append("files", file));
+      setUploadStage("Creating video previews...");
+      const body = new FormData();
+      for (const file of fileArray) {
+        if (!isVideoFile(file)) continue;
+        const preview = await createVideoPreview(file).catch(() => null);
+        if (preview) {
+          body.append("video_thumbnail", preview.thumbnail, file.name);
+          body.append("video_contact_sheet", preview.contactSheet, file.name);
+        }
+      }
+      fileArray.forEach((file) => body.append("files", file));
       await uploadWithProgress(body, policy, (progress) => { setUploadProgress(progress); setUploadStage(progress < 100 ? `Uploading ${fileArray.length} file${fileArray.length === 1 ? "" : "s"}...` : "Encrypting and saving..."); });
       await loadFiles();
     }
@@ -265,10 +275,10 @@ function App() {
     <section className="toolbar"><label><input type="checkbox" checked={pageData.items.length > 0 && selected.size === pageData.items.length} onChange={(event) => setSelected(event.target.checked ? new Set(pageData.items.map((item) => item.id)) : new Set())} /> Select page</label><span>{selected.size} selected</span><input className="filter" type="search" value={filterText} onChange={(event) => setFilterText(event.target.value)} placeholder="Filter by filename..." aria-label="Filter by filename" /><label className="compact-label">Page size<select value={pageSizeMode} onChange={(event) => { const value = event.target.value === "auto" ? "auto" : Number(event.target.value) as PageSizeMode; sessionStorage.setItem("privater-page-size", String(value)); setPageSizeMode(value); setPage(1); }}><option value="auto">Auto ({autoPageSize})</option>{[5,10,20,40,50].map((size) => <option key={size} value={size}>{size}</option>)}</select></label><label className="compact-label">Thumbnail<select value={thumbnailSize} onChange={(event) => { const value = event.target.value as ThumbnailSize; sessionStorage.setItem("privater-thumbnail-size", value); setThumbnailSize(value); setPage(1); }}><option>S</option><option>M</option><option>L</option><option>XL</option><option>XXL</option></select></label><select aria-label="Sort files" value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}><option value="name">Filename</option><option value="newest">Newest</option><option value="size">Largest</option><option value="type">Type</option></select></section>
     {error && <p className="banner error">{error}</p>}
     {!filesLoading && <section className="grid" ref={gridRef}>{pageData.items.map((item, index) => {
-      const imageIndex = images.findIndex((image) => image.id === item.id);
+      const visualIndex = visuals.findIndex((visual) => visual.id === item.id);
       return <article key={item.id} data-index={index} className={`${selected.has(item.id) ? "selected" : ""} ${cursor === index ? "cursor" : ""}`} onClick={() => setCursor(index)}>
         {item.encrypted && <span className="encrypted-badge" title="Encrypted file" aria-label="Encrypted file">&#128274;</span>}
-        {item.decryptionFailed ? <div className="preview non-image decrypt-failed" title="Decryption failed: wrong passphrase or salt, unsupported format, or damaged file"><span className="failed-file-icon" aria-label="Decryption failed">!</span></div> : item.mime.startsWith("image/") ? <button className="preview" title={`Open ${item.filename}`} onClick={() => setLightbox(imageIndex)}>{item.hasThumbnail ? <AuthImage src={`/api/files/${item.id}/thumbnail`} alt="" /> : <span className="file-icon">IMAGE</span>}</button> : isEditableText(item.filename) ? <button className="preview non-image" title={`Open ${item.filename}`} onClick={() => openText(item)}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase()}</span></button> : <div className="preview non-image" aria-label={`${item.filename}, use the download button to download`}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase() || "FILE"}</span></div>}
+        {item.decryptionFailed ? <div className="preview non-image decrypt-failed" title="Decryption failed: wrong passphrase or salt, unsupported format, or damaged file"><span className="failed-file-icon" aria-label="Decryption failed">!</span></div> : item.mime.startsWith("image/") || item.hasContactSheet ? <button className="preview" title={`Open ${item.filename}`} onClick={() => setLightbox(visualIndex)}>{item.hasThumbnail ? <AuthImage src={`/api/files/${item.id}/thumbnail`} alt="" /> : <span className="file-icon">{item.mime.startsWith("video/") ? "VIDEO" : "IMAGE"}</span>}</button> : isEditableText(item.filename) ? <button className="preview non-image" title={`Open ${item.filename}`} onClick={() => openText(item)}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase()}</span></button> : <div className="preview non-image" aria-label={`${item.filename}, use the download button to download`}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase() || "FILE"}</span></div>}
         <div className="meta"><input aria-label={`Select ${item.filename}`} type="checkbox" checked={selected.has(item.id)} onChange={() => toggle(item.id)} /><div><strong title={item.filename === item.storageFilename ? item.filename : `${item.filename} (${item.storageFilename})`}>{item.filename}</strong><small>{item.decryptionFailed ? "Decryption failed" : formatSize(item.size)}</small></div><details className="file-menu" onClick={(event) => event.stopPropagation()}><summary title={`Actions for ${item.filename}`} aria-label={`Actions for ${item.filename}`}>⋮</summary><div>{isEditableText(item.filename) && <button disabled={item.decryptionFailed} onClick={() => openText(item)}>{status.readOnly ? "View" : "Edit"}</button>}<button disabled={item.decryptionFailed} onClick={() => openBlob(`/api/files/${item.id}/download`, item.filename)}>Download</button><button disabled={status.readOnly || item.decryptionFailed || busy} onClick={() => transformFile(item)}>{item.encrypted ? "Decrypt" : "Encrypt"}</button><button disabled={status.readOnly} onClick={() => openMoveFolders([item.id])}>Move to…</button></div></details></div>
       </article>;
     })}</section>}
@@ -276,7 +286,7 @@ function App() {
     {!filesLoading && !pageData.items.length && <section className="empty"><h2>{query ? "No matching files" : "Your vault is empty"}</h2><p>{query ? "Try a different filename filter." : "Drop files here or use Upload. Only encrypted .enc containers will be saved."}</p></section>}
     {!filesLoading && <footer><button disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</button><nav className="pages" aria-label="Pages">{pageNumbers.map((number, index) => <span key={number}>{index > 0 && number - pageNumbers[index - 1] > 1 && <i>…</i>}<button className={number === page ? "current" : ""} aria-current={number === page ? "page" : undefined} onClick={() => setPage(number)}>{number}</button></span>)}</nav><button disabled={page >= totalPages} onClick={() => setPage(page + 1)}>Next</button></footer>}
     {dragging && <div className="drop" onDragOver={(event) => event.preventDefault()} onDragLeave={() => setDragging(false)} onDrop={(event: DragEvent) => { event.preventDefault(); upload(event.dataTransfer.files); }}><div><strong>Drop to encrypt</strong><span>Plaintext is never stored in the vault</span></div></div>}
-    {lightbox !== null && images[lightbox] && <div className="lightbox" role="dialog" aria-modal="true" aria-label={images[lightbox].filename}><button className="close" onClick={() => setLightbox(null)}>×</button><button className="nav prev" onClick={() => setLightbox((lightbox - 1 + images.length) % images.length)}>‹</button><LightboxImage key={images[lightbox].id} item={images[lightbox]} /><button className="nav next" onClick={() => setLightbox((lightbox + 1) % images.length)}>›</button><p>{images[lightbox].filename} ({images[lightbox].storageFilename})</p></div>}
+    {lightbox !== null && visuals[lightbox] && <div className="lightbox" role="dialog" aria-modal="true" aria-label={visuals[lightbox].filename}><button className="close" onClick={() => setLightbox(null)}>×</button><button className="nav prev" onClick={() => setLightbox((lightbox - 1 + visuals.length) % visuals.length)}>‹</button><LightboxImage key={visuals[lightbox].id} item={visuals[lightbox]} /><button className="nav next" onClick={() => setLightbox((lightbox + 1) % visuals.length)}>›</button><p>{visuals[lightbox].filename} ({visuals[lightbox].storageFilename})</p></div>}
     {conflictPrompt && <div className="modal-backdrop"><section className="conflict-dialog" role="dialog" aria-modal="true" aria-labelledby="conflict-title"><h2 id="conflict-title">Files already exist</h2><p>{conflictPrompt.names.length} uploaded filename{conflictPrompt.names.length === 1 ? "" : "s"} already exist in this vault.</p><ul>{conflictPrompt.names.slice(0, 6).map((name) => <li key={name} title={name}>{name}</li>)}{conflictPrompt.names.length > 6 && <li>and {conflictPrompt.names.length - 6} more...</li>}</ul><div><button onClick={() => { conflictPrompt.resolve("rename"); setConflictPrompt(null); }}>Rename new files</button><button className="danger primary-danger" onClick={() => { conflictPrompt.resolve("overwrite"); setConflictPrompt(null); }}>Rewrite existing files</button></div></section></div>}
     {folderDialog && <div className="modal-backdrop"><section className="folder-dialog" role="dialog" aria-modal="true" aria-labelledby="folder-title"><h2 id="folder-title">{moveIds ? `Move ${moveIds.length} file${moveIds.length === 1 ? "" : "s"} to` : "Choose working folder"}</h2><p className="folder-path">/{folderDialog.path}</p><div className="folder-list">{folderDialog.parent !== null && <button onClick={() => openFolders(folderDialog.parent ?? "")}>Parent folder</button>}{folderDialog.folders.map((folder) => <button key={folder.path} onClick={() => openFolders(folder.path)}>Folder: {folder.name}</button>)}{!folderDialog.folders.length && <p>No subfolders</p>}</div><div className="dialog-actions"><button onClick={() => { setFolderDialog(null); setMoveIds(null); }}>Cancel</button><button className="primary" onClick={() => moveIds ? moveFiles(folderDialog.path) : chooseFolder(folderDialog.path)}>{moveIds ? "Move here" : "Use this folder"}</button></div></section></div>}
     {busy && <div className="busy upload-status"><div><strong>{uploadProgress === null ? (uploadStage || "Working securely...") : uploadStage}</strong>{uploadProgress !== null && <span>{uploadProgress}%</span>}</div>{uploadProgress !== null && <progress max="100" value={uploadProgress} />}</div>}
@@ -314,10 +324,68 @@ function LightboxImage({ item }: { item: Item }) {
   const [full, setFull] = useState("");
   useEffect(() => {
     let live = true; let object = "";
-    api(`/api/files/${item.id}/content`).then((response) => response.blob()).then((blob) => { object = URL.createObjectURL(blob); if (live) setFull(object); }).catch(() => {});
+    const path = item.hasContactSheet ? `/api/files/${item.id}/contact-sheet` : `/api/files/${item.id}/content`;
+    api(path).then((response) => response.blob()).then((blob) => { object = URL.createObjectURL(blob); if (live) setFull(object); }).catch(() => {});
     return () => { live = false; if (object) URL.revokeObjectURL(object); };
   }, [item.id]);
-  return <div className="lightbox-image"><AuthImage src={`/api/files/${item.id}/thumbnail`} alt="" />{full ? <img className="full" src={full} alt={item.filename} /> : <div className="image-loading"><span /><b>Loading full image...</b></div>}</div>;
+  return <div className="lightbox-image"><AuthImage src={`/api/files/${item.id}/thumbnail`} alt="" />{full ? <img className="full" src={full} alt={item.filename} /> : <div className="image-loading"><span /><b>{item.hasContactSheet ? "Loading video contact sheet..." : "Loading full image..."}</b></div>}</div>;
+}
+
+function isVideoFile(file: File) {
+  if (file.type.startsWith("video/")) return true;
+  return ["mp4", "m4v", "mov", "webm", "ogv", "avi", "mkv"].includes(file.name.split(".").pop()?.toLowerCase() ?? "");
+}
+
+async function createVideoPreview(file: File) {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement("video");
+  video.preload = "metadata";
+  video.muted = true;
+  video.src = url;
+  try {
+    await mediaEvent(video, "loadedmetadata", 15_000);
+    if (!Number.isFinite(video.duration) || video.duration <= 0) throw new Error("Video duration unavailable");
+    const sheet = document.createElement("canvas");
+    const cellWidth = 320, cellHeight = 180;
+    sheet.width = cellWidth * 4; sheet.height = cellHeight * 4;
+    const context = sheet.getContext("2d");
+    if (!context) throw new Error("Canvas unavailable");
+    context.fillStyle = "#080a0d"; context.fillRect(0, 0, sheet.width, sheet.height);
+    for (let index = 0; index < 16; index++) {
+      video.currentTime = Math.max(0, Math.min(video.duration - 0.05, video.duration * (index + 1) / 17));
+      await mediaEvent(video, "seeked", 10_000);
+      drawVideoFrame(context, video, (index % 4) * cellWidth, Math.floor(index / 4) * cellHeight, cellWidth, cellHeight);
+    }
+    const thumb = document.createElement("canvas"); thumb.width = 640; thumb.height = 360;
+    const thumbContext = thumb.getContext("2d");
+    if (!thumbContext) throw new Error("Canvas unavailable");
+    thumbContext.drawImage(sheet, 0, cellHeight * 2, cellWidth, cellHeight, 0, 0, thumb.width, thumb.height);
+    return {
+      thumbnail: await canvasBlob(thumb, .8),
+      contactSheet: await canvasBlob(sheet, .78),
+    };
+  } finally {
+    video.removeAttribute("src"); video.load(); URL.revokeObjectURL(url);
+  }
+}
+
+function mediaEvent(target: HTMLVideoElement, event: string, timeout: number) {
+  return new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => done(new Error(`Video ${event} timeout`)), timeout);
+    const success = () => done(); const failure = () => done(new Error("Video decoding failed"));
+    const done = (error?: Error) => { clearTimeout(timer); target.removeEventListener(event, success); target.removeEventListener("error", failure); error ? reject(error) : resolve(); };
+    target.addEventListener(event, success, { once: true }); target.addEventListener("error", failure, { once: true });
+  });
+}
+
+function drawVideoFrame(context: CanvasRenderingContext2D, video: HTMLVideoElement, x: number, y: number, width: number, height: number) {
+  const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
+  const drawWidth = video.videoWidth * scale, drawHeight = video.videoHeight * scale;
+  context.drawImage(video, x + (width - drawWidth) / 2, y + (height - drawHeight) / 2, drawWidth, drawHeight);
+}
+
+function canvasBlob(canvas: HTMLCanvasElement, quality: number) {
+  return new Promise<Blob>((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("JPEG encoding failed")), "image/jpeg", quality));
 }
 
 createRoot(document.getElementById("root")!).render(<StrictMode><App /></StrictMode>);
