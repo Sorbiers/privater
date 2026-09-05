@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.1.0 — 2026-09-05
+
+### Added
+
+- Video thumbnails, contact sheets, and in-app audio playback.
+- Folder creation, encrypted folder titles, and recursive folder drag-and-drop uploads.
+- Per-upload choice to conceal outer container filenames.
+
+### Changed
+
+- Upload conflict handling now supports skipping individual conflicting files and reports progress per file.
+- Video previews fall back to locally installed FFmpeg when browser preview generation is unavailable.
+
 ## 3.0.0 — 2026-08-03
 
 ### Added

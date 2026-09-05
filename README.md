@@ -1,6 +1,6 @@
 # Privater
 
-Privater 3.0.0 is a local-first file gallery launched from a command line. It displays ordinary files and self-contained encrypted `.enc` containers in one browser interface, with image thumbnails, pagination, filtering, uploads, downloads, deletion, moves, encryption/decryption, and text editing.
+Privater 3.1.0 is a local-first file gallery launched from a command line. It displays ordinary files and self-contained encrypted `.enc` containers in one browser interface, with image and video previews, pagination, filtering, uploads, downloads, deletion, moves, encryption/decryption, and text editing.
 
 > Privater is a personal privacy tool, not an independently audited cryptographic product. Keep backups. A forgotten passphrase or salt cannot be recovered.
 

@@ -19,7 +19,7 @@ use axum::{
 use clap::Parser;
 use image::ImageFormat;
 use privater::container::{self, Metadata};
-use privater::video::cached_video_previews;
+use privater::video::{cached_video_previews, video_previews_from_bytes};
 use rand::{distr::Alphanumeric, Rng};
 use rayon::prelude::*;
 use rust_embed::Embed;
@@ -88,6 +88,7 @@ struct Status {
     locked: bool,
     read_only: bool,
     vault_name: String,
+    folder_title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -139,23 +140,44 @@ struct ConflictRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ConflictResponse {
     conflicts: Vec<String>,
+    conflict_indices: Vec<usize>,
 }
 
 #[derive(Deserialize)]
 struct UploadQuery {
     conflict: Option<String>,
+    destination: Option<String>,
+    hide_filenames: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct FolderQuery {
     path: Option<String>,
+    hide_filenames: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct ChangeFolderRequest {
     path: String,
+}
+
+#[derive(Deserialize)]
+struct CreateFolderRequest {
+    parent: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct FolderMetadataUpdate {
+    title: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FolderMetadata {
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +206,7 @@ struct TextFileUpdate {
 struct FolderEntry {
     name: String,
     path: String,
+    title: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -191,6 +214,7 @@ struct FolderEntry {
 struct FolderPage {
     path: String,
     parent: Option<String>,
+    title: Option<String>,
     folders: Vec<FolderEntry>,
 }
 
@@ -234,6 +258,8 @@ async fn main() -> Result<()> {
         .route("/api/lock", post(lock))
         .route("/api/refresh", post(refresh))
         .route("/api/folders", get(folders))
+        .route("/api/folders/create", post(create_folder))
+        .route("/api/folders/metadata", post(update_folder_metadata))
         .route("/api/folders/change", post(change_folder))
         .route("/api/files", get(files).post(upload))
         .route("/api/files/conflicts", post(conflicts))
@@ -306,6 +332,8 @@ fn id_for(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     format!("{:x}", Sha256::digest(name.as_bytes()))
 }
+const FOLDER_META_FILENAME: &str = ".meta.json.enc";
+
 fn candidates(folder: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(folder)
         .into_iter()
@@ -317,7 +345,9 @@ fn candidates(folder: &Path) -> Vec<PathBuf> {
                 && !p
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(".privater-"))
+                    .is_some_and(|name| {
+                        name.starts_with(".privater-") || name == FOLDER_META_FILENAME
+                    })
         })
         .collect()
 }
@@ -508,10 +538,17 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .and_then(|v| v.to_str())
         .unwrap_or("vault")
         .to_owned();
+    let folder_title = state
+        .master_key
+        .read()
+        .await
+        .as_ref()
+        .and_then(|root| read_folder_title(&folder, root));
     Json(Status {
         locked: state.master_key.read().await.is_none(),
         read_only: state.read_only,
         vault_name,
+        folder_title,
     })
     .into_response()
 }
@@ -577,6 +614,46 @@ fn resolve_folder(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(candidate)
 }
 
+fn read_folder_title(folder: &Path, root: &[u8; 32]) -> Option<String> {
+    let bytes = std::fs::read(folder.join(FOLDER_META_FILENAME)).ok()?;
+    let (_, plaintext) = container::decrypt(root, &bytes).ok()?;
+    let metadata: FolderMetadata = serde_json::from_slice(&plaintext).ok()?;
+    let title = metadata.title.trim();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+fn save_folder_title(folder: &Path, root: &[u8; 32], title: &str) -> Result<()> {
+    let title = title.trim();
+    anyhow::ensure!(title.chars().count() <= 200, "title is too long");
+    let plaintext = serde_json::to_vec(&FolderMetadata {
+        title: title.to_owned(),
+    })?;
+    let metadata = Metadata {
+        filename: FOLDER_META_FILENAME.to_owned(),
+        mime: "application/json".to_owned(),
+        size: plaintext.len() as u64,
+        imported_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        thumbnail_jpeg: None,
+        contact_sheet_jpeg: None,
+    };
+    let encrypted = container::encrypt(root, &metadata, &plaintext)?;
+    let path = folder.join(FOLDER_META_FILENAME);
+    if path.exists() {
+        atomic_replace(&path, &encrypted)
+    } else {
+        let partial = folder.join(format!(".privater-{}.partial", rand::random::<u64>()));
+        std::fs::write(&partial, encrypted)?;
+        if let Err(error) = std::fs::rename(&partial, &path) {
+            let _ = std::fs::remove_file(partial);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
 async fn folders(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -592,6 +669,9 @@ async fn folders(
         },
         None => state.active_folder.read().await.clone(),
     };
+    let Some(root) = active_key(&state).await else {
+        return (StatusCode::LOCKED, "vault is locked").into_response();
+    };
     let mut entries = Vec::new();
     if let Ok(read) = std::fs::read_dir(&base) {
         for entry in read.flatten() {
@@ -603,6 +683,7 @@ async fn folders(
                     entries.push(FolderEntry {
                         name: name.to_owned(),
                         path: relative_folder(&state.folder, &path),
+                        title: read_folder_title(&path, &root),
                     });
                 }
             }
@@ -617,9 +698,89 @@ async fn folders(
     Json(FolderPage {
         path: relative,
         parent,
+        title: read_folder_title(&base, &root),
         folders: entries,
     })
     .into_response()
+}
+
+async fn update_folder_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FolderMetadataUpdate>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return unauthorized();
+    }
+    if state.read_only {
+        return (StatusCode::FORBIDDEN, "vault is read-only").into_response();
+    }
+    let Some(root) = active_key(&state).await else {
+        return (StatusCode::LOCKED, "vault is locked").into_response();
+    };
+    let folder = state.active_folder.read().await.clone();
+    match save_folder_title(&folder, &root, &body.title) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) if error.to_string() == "title is too long" => {
+            (StatusCode::BAD_REQUEST, error.to_string()).into_response()
+        }
+        Err(error) => {
+            warn!(%error, "folder metadata save failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "folder metadata save failed",
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn create_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateFolderRequest>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return unauthorized();
+    }
+    if state.read_only {
+        return (StatusCode::FORBIDDEN, "vault is read-only").into_response();
+    }
+    if state.master_key.read().await.is_none() {
+        return (StatusCode::LOCKED, "vault is locked").into_response();
+    }
+    let name = body.name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().count() > 200
+        || name.contains(['/', '\\'])
+        || name.chars().any(|value| value.is_control())
+    {
+        return (StatusCode::BAD_REQUEST, "invalid folder name").into_response();
+    }
+    let parent = match resolve_folder(&state.folder, &body.parent) {
+        Ok(path) => path,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid parent folder").into_response(),
+    };
+    let destination = parent.join(name);
+    if destination.exists() {
+        return if destination.is_dir() {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            (StatusCode::CONFLICT, "a file with this name already exists").into_response()
+        };
+    }
+    match std::fs::create_dir(&destination) {
+        Ok(()) => {
+            info!(folder = %destination.display(), "folder created");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(error) => {
+            warn!(folder = %destination.display(), %error, "folder creation failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "folder creation failed").into_response()
+        }
+    }
 }
 
 async fn change_folder(
@@ -711,23 +872,37 @@ fn make_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
 async fn conflicts(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<FolderQuery>,
     Json(body): Json<ConflictRequest>,
 ) -> Response {
     if !authorized(&headers, &state) {
         return unauthorized();
     }
-    let folder = state.active_folder.read().await.clone();
+    let folder = match query.path.as_deref() {
+        Some(path) => match resolve_folder(&state.folder, path) {
+            Ok(path) => path,
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid folder").into_response(),
+        },
+        None => state.active_folder.read().await.clone(),
+    };
+    let hide_filenames = query.hide_filenames.unwrap_or(state.hide_filenames);
     let mut seen = HashSet::new();
-    let conflicts = body
-        .filenames
-        .into_iter()
-        .map(|name| safe_name(&name))
-        .filter(|name| {
-            !seen.insert(name.to_lowercase())
-                || storage_path(&folder, name, state.hide_filenames).exists()
-        })
-        .collect();
-    Json(ConflictResponse { conflicts }).into_response()
+    let mut conflicts = Vec::new();
+    let mut conflict_indices = Vec::new();
+    for (index, requested_name) in body.filenames.into_iter().enumerate() {
+        let name = safe_name(&requested_name);
+        if !seen.insert(name.to_lowercase())
+            || storage_path(&folder, &name, hide_filenames).exists()
+        {
+            conflicts.push(name);
+            conflict_indices.push(index);
+        }
+    }
+    Json(ConflictResponse {
+        conflicts,
+        conflict_indices,
+    })
+    .into_response()
 }
 
 async fn upload(
@@ -752,29 +927,57 @@ async fn upload(
         )
             .into_response();
     };
-    let folder = state.active_folder.read().await.clone();
+    let folder = match query.destination.as_deref() {
+        Some(path) => match resolve_folder(&state.folder, path) {
+            Ok(path) => path,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "invalid destination folder").into_response()
+            }
+        },
+        None => state.active_folder.read().await.clone(),
+    };
+    let hide_filenames = query.hide_filenames.unwrap_or(state.hide_filenames);
+    let content_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("unknown");
+    info!(content_length, folder = %folder.display(), "upload request started");
     let mut count = 0usize;
     let mut video_thumbnails: HashMap<String, Vec<u8>> = HashMap::new();
     let mut video_contact_sheets: HashMap<String, Vec<u8>> = HashMap::new();
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => {
+                warn!(%error, "multipart upload parsing failed");
+                return (StatusCode::BAD_REQUEST, "invalid multipart upload").into_response();
+            }
+        };
         if matches!(
             field.name(),
             Some("video_thumbnail" | "video_contact_sheet")
         ) {
             let kind = field.name().unwrap_or_default().to_owned();
             let filename = safe_name(field.file_name().unwrap_or("file"));
-            if let Ok(bytes) = field.bytes().await {
-                let limit = if kind == "video_thumbnail" {
-                    256 * 1024
+            let bytes = match field.bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    warn!(%error, %filename, "video preview upload read failed");
+                    return (StatusCode::BAD_REQUEST, "invalid video preview upload")
+                        .into_response();
+                }
+            };
+            let limit = if kind == "video_thumbnail" {
+                256 * 1024
+            } else {
+                1024 * 1024
+            };
+            if bytes.len() <= limit && image::load_from_memory(&bytes).is_ok() {
+                if kind == "video_thumbnail" {
+                    video_thumbnails.insert(filename, bytes.to_vec());
                 } else {
-                    1024 * 1024
-                };
-                if bytes.len() <= limit && image::load_from_memory(&bytes).is_ok() {
-                    if kind == "video_thumbnail" {
-                        video_thumbnails.insert(filename, bytes.to_vec());
-                    } else {
-                        video_contact_sheets.insert(filename, bytes.to_vec());
-                    }
+                    video_contact_sheets.insert(filename, bytes.to_vec());
                 }
             }
             continue;
@@ -783,16 +986,39 @@ async fn upload(
             continue;
         }
         let requested_name = safe_name(field.file_name().unwrap_or("file"));
+        if query.conflict.as_deref() == Some("skip")
+            && storage_path(&folder, &requested_name, hide_filenames).exists()
+        {
+            continue;
+        }
         let overwrite = query.conflict.as_deref() == Some("overwrite");
-        let (path, name) =
-            destination_path(&folder, &requested_name, state.hide_filenames, overwrite);
+        let (path, name) = destination_path(&folder, &requested_name, hide_filenames, overwrite);
         let mime = field.content_type().map(str::to_owned).unwrap_or_else(|| {
             mime_guess::from_path(&name)
                 .first_or_octet_stream()
                 .to_string()
         });
-        let Ok(data) = field.bytes().await else {
-            return (StatusCode::BAD_REQUEST, "invalid upload").into_response();
+        let data = match field.bytes().await {
+            Ok(data) => data,
+            Err(error) => {
+                warn!(%error, filename = %requested_name, "file upload body read failed");
+                return (StatusCode::BAD_REQUEST, "invalid file upload").into_response();
+            }
+        };
+        let browser_thumbnail = video_thumbnails.remove(&requested_name);
+        let browser_contact_sheet = video_contact_sheets.remove(&requested_name);
+        let ffmpeg_previews = if mime.starts_with("video/")
+            && (browser_thumbnail.is_none() || browser_contact_sheet.is_none())
+        {
+            let previews = video_previews_from_bytes(&data);
+            if previews.is_some() {
+                info!(filename = %requested_name, "generated missing upload preview with ffmpeg");
+            } else {
+                warn!(filename = %requested_name, "browser preview missing and ffmpeg fallback failed");
+            }
+            previews
+        } else {
+            None
         };
         let meta = Metadata {
             filename: name.clone(),
@@ -805,12 +1031,17 @@ async fn upload(
             thumbnail_jpeg: if mime.starts_with("image/") {
                 make_thumbnail(&data)
             } else if mime.starts_with("video/") {
-                video_thumbnails.remove(&requested_name)
+                browser_thumbnail.or_else(|| {
+                    ffmpeg_previews
+                        .as_ref()
+                        .map(|preview| preview.thumbnail_jpeg.clone())
+                })
             } else {
                 None
             },
             contact_sheet_jpeg: if mime.starts_with("video/") {
-                video_contact_sheets.remove(&requested_name)
+                browser_contact_sheet
+                    .or_else(|| ffmpeg_previews.map(|preview| preview.contact_sheet_jpeg))
             } else {
                 None
             },
@@ -1497,7 +1728,7 @@ async fn frontend(uri: Uri) -> Response {
         requested
     };
     match Frontend::get(path).or_else(|| Frontend::get("index.html")) {
-        Some(asset) => Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, mime_guess::from_path(path).first_or_octet_stream().as_ref()).header(header::CACHE_CONTROL, "no-store").header(header::CONTENT_SECURITY_POLICY, "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'").body(Body::from(asset.data)).unwrap(),
+        Some(asset) => Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, mime_guess::from_path(path).first_or_octet_stream().as_ref()).header(header::CACHE_CONTROL, "no-store").header(header::CONTENT_SECURITY_POLICY, "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'").body(Body::from(asset.data)).unwrap(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1520,5 +1751,30 @@ mod filename_tests {
         assert_eq!(outer.len(), 28);
         assert!(outer.ends_with(".enc"));
         assert!(!outer.contains("example"));
+    }
+
+    #[test]
+    fn folder_title_is_encrypted_replaceable_and_not_indexed() {
+        let folder = std::env::temp_dir().join(format!(
+            "privater-folder-metadata-test-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let root = container::derive_master_key("passphrase", "vault-salt").unwrap();
+
+        save_folder_title(&folder, &root, "Family archive").unwrap();
+        assert_eq!(
+            read_folder_title(&folder, &root).as_deref(),
+            Some("Family archive")
+        );
+        assert!(candidates(&folder).is_empty());
+
+        save_folder_title(&folder, &root, "Updated title").unwrap();
+        assert_eq!(
+            read_folder_title(&folder, &root).as_deref(),
+            Some("Updated title")
+        );
+
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

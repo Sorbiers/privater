@@ -1,8 +1,8 @@
 use std::{
-    fs,
-    io::Cursor,
+    fs::{self, OpenOptions},
+    io::{Cursor, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::OnceLock,
     time::UNIX_EPOCH,
 };
@@ -16,13 +16,17 @@ pub struct VideoPreviews {
     pub contact_sheet_jpeg: Vec<u8>,
 }
 
-/// Generate or load disposable video previews. Failure is intentionally silent to callers.
-pub fn cached_video_previews(video: &Path, cache_folder: &Path) -> Option<VideoPreviews> {
+fn commands_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    if !*AVAILABLE.get_or_init(|| {
+    *AVAILABLE.get_or_init(|| {
         Command::new("ffmpeg").arg("-version").output().is_ok()
             && Command::new("ffprobe").arg("-version").output().is_ok()
-    }) {
+    })
+}
+
+/// Generate or load disposable video previews. Failure is intentionally silent to callers.
+pub fn cached_video_previews(video: &Path, cache_folder: &Path) -> Option<VideoPreviews> {
+    if !commands_available() {
         return None;
     }
     let metadata = fs::metadata(video).ok()?;
@@ -58,15 +62,92 @@ pub fn cached_video_previews(video: &Path, cache_folder: &Path) -> Option<VideoP
         return None;
     }
     let bytes = fs::read(&temporary).ok()?;
-    let image = image::load_from_memory(&bytes).ok()?;
+    let previews = previews_from_contact_sheet(bytes)?;
+    fs::write(&thumbnail, &previews.thumbnail_jpeg).ok()?;
+    fs::rename(&temporary, &contact).ok()?;
+    read_pair(&thumbnail, &contact)
+}
+
+struct TemporaryVideo(PathBuf);
+
+impl TemporaryVideo {
+    fn create(bytes: &[u8]) -> Option<Self> {
+        let path =
+            std::env::temp_dir().join(format!(".privater-video-{}.partial", rand::random::<u64>()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        if file.write_all(bytes).is_err() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(Self(path))
+    }
+}
+
+impl Drop for TemporaryVideo {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Generate previews for an upload using a short-lived seekable input for MP4 compatibility.
+pub fn video_previews_from_bytes(video: &[u8]) -> Option<VideoPreviews> {
+    if !commands_available() {
+        return None;
+    }
+    let temporary = TemporaryVideo::create(video)?;
+    let duration = probe_duration(&temporary.0)?;
+    let frame_rate = 16.0 / duration.max(0.1);
+    let filter = format!(
+        "fps={frame_rate:.10},scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:color=black,tile=4x4"
+    );
+    let child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            temporary.0.to_str()?,
+            "-vf",
+            &filter,
+        ])
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    previews_from_contact_sheet(output.stdout)
+}
+
+fn previews_from_contact_sheet(contact_sheet_jpeg: Vec<u8>) -> Option<VideoPreviews> {
+    let image = image::load_from_memory(&contact_sheet_jpeg).ok()?;
+    if image.width() < 320 || image.height() < 540 {
+        return None;
+    }
     let representative = image.crop_imm(0, 180 * 2, 320, 180).thumbnail(640, 360);
     let mut encoded = Cursor::new(Vec::new());
     representative
         .write_to(&mut encoded, ImageFormat::Jpeg)
         .ok()?;
-    fs::write(&thumbnail, encoded.get_ref()).ok()?;
-    fs::rename(&temporary, &contact).ok()?;
-    read_pair(&thumbnail, &contact)
+    Some(VideoPreviews {
+        thumbnail_jpeg: encoded.into_inner(),
+        contact_sheet_jpeg,
+    })
 }
 
 fn probe_duration(video: &Path) -> Option<f64> {
@@ -135,6 +216,13 @@ mod tests {
         let contact = image::load_from_memory(&previews.contact_sheet_jpeg).unwrap();
         assert_eq!((thumbnail.width(), thumbnail.height()), (640, 360));
         assert_eq!((contact.width(), contact.height()), (1280, 720));
+        let memory_previews = video_previews_from_bytes(&fs::read(&video).unwrap())
+            .expect("in-memory video previews");
+        let memory_contact = image::load_from_memory(&memory_previews.contact_sheet_jpeg).unwrap();
+        assert_eq!(
+            (memory_contact.width(), memory_contact.height()),
+            (1280, 720)
+        );
         let _ = fs::remove_dir_all(folder);
     }
 }
