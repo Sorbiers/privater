@@ -99,6 +99,12 @@ The React UI provides responsive page and thumbnail sizing, automatic viewport-b
 
 For video uploads, the browser seeks to 16 evenly distributed frames, draws a 4×4 JPEG contact sheet and representative thumbnail using canvas, and sends both before the original multipart file. Decode or timeout failures are ignored and leave the normal video icon. Encrypted previews live inside authenticated metadata. Ordinary videos use FFmpeg/FFprobe only when both commands are available; their hashed cache files are disposable and invalidated by path, size, or modification time.
 
+Video playback uses a short-lived, file-scoped HttpOnly cookie obtained with the session bearer token. The backend serves bounded byte ranges and authenticates every decrypted container chunk used in a response. Closing the player revokes the playback session; locking clears all playback sessions. Responses are marked no-store. Playback does not intentionally write plaintext video files, although the browser and operating system may retain plaintext in memory, caches, swap, or crash dumps. Uploads use browser-generated previews only and no longer create a temporary plaintext video for FFmpeg.
+
+MP4Box.js inspects MP4/MOV metadata through authenticated range requests and reads subtitle samples for `tx3g` and `wvtt` tracks. The browser converts those samples into in-memory WebVTT tracks, revokes their object URLs when the player closes, and retains the separate same-name `.vtt` subtitle option. Unsupported embedded formats are reported; fragmented subtitle tracks are not yet supported.
+
+Visible video cards obtain duration through a separate, short-lived range session and browser media metadata. Probes are limited to three concurrent requests and do not interfere with player sessions. Unsupported or unreadable media omit the duration badge. File-type badges use the original filename available after unlock.
+
 Browser object URLs are revoked during cleanup. Decrypted responses use `Cache-Control: no-store`, but the operating system/browser may still persist downloads outside Privater's control.
 
 ## Security boundaries and known limitations

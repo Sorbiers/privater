@@ -13,6 +13,7 @@
     "@types/react-dom": "latest",
     "@uiw/react-md-editor": "latest",
     "@vitejs/plugin-react": "latest",
+    "mp4box": "^2.6.0",
     "react": "latest",
     "react-dom": "latest",
     "rehype-sanitize": "latest",

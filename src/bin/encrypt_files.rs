@@ -10,7 +10,7 @@ use clap::{Parser, ValueEnum};
 use glob::glob;
 use image::ImageFormat;
 use privater::container::{self, Metadata};
-use privater::video::cached_video_previews;
+use privater::video::{cached_video_previews, probe_video_info};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -166,6 +166,11 @@ fn encrypt_one(
                 .map(|preview| preview.thumbnail_jpeg.clone())
         },
         contact_sheet_jpeg: video_previews.map(|preview| preview.contact_sheet_jpeg),
+        video: if mime.starts_with("video/") {
+            probe_video_info(source)
+        } else {
+            None
+        },
     };
     let encrypted = container::encrypt(root, &metadata, &plaintext)?;
     commit(

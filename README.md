@@ -18,6 +18,7 @@ Privater 3.1.0 is a local-first file gallery launched from a command line. It di
 - JSON validation in the browser and backend
 - Video gallery thumbnails and 4×4 contact sheets, generated in-browser during upload
 - Optional FFmpeg/FFprobe previews for ordinary videos and batch CLI encryption
+- In-browser video playback with authenticated, seekable decryption
 - Batch `encrypt_files` and `decrypt_files` commands
 
 ## Requirements
@@ -54,11 +55,25 @@ The app binds to `127.0.0.1` and selects an available port by default. Useful op
 --no-open            Do not open the browser automatically
 --read-only          Disable modifications
 --hide-filenames     Store encrypted containers under deterministic hashed names
+--phone              Enable phone pairing and Chromecast on the trusted LAN
+--session-code 0042  Set a four-digit one-time phone pairing code (requires --phone)
 ```
 
 The salt is not secret, but the identical salt and passphrase are required to decrypt containers. Neither is stored by Privater.
 
+To use a phone and Chromecast, run `privater.exe "<vault-folder>" --salt "<salt>" --phone --session-code 0042`, unlock the vault in the laptop browser, and open the printed LAN address on the phone. Enter the printed code on the phone within ten minutes. The code permits one pairing and is disabled after five incorrect attempts; the phone receives a separate random session credential and cannot unlock the vault. Restart Privater for a new pairing code. The Cast action is available on media files; select images, videos, or audio and choose Cast queue. Images advance after the selected slide duration and videos or audio advance when playback ends. Cast controls include previous, next, seeking, and playback speed (when supported by the receiver). If discovery does not find the device, enter its local IPv4 address in the Cast dialog.
+
+Phone pairing, browsing, and Cast media use HTTP on the LAN. The pairing code, phone session credential, filenames, decrypted media, and subtitles may be observed by network participants. Use only a trusted home network. Cast media access uses a random, expiring ticket scoped to the chosen device IP and selected files; stopping Cast or locking the vault revokes it. Device identity is not independently verified, so a hostile LAN device could impersonate a Chromecast. No plaintext media files are intentionally created for casting. Device and browser codec support varies, and Chromecast may need internet access to load its default receiver.
+
 Video preview generation is optional. Web uploads use browser video decoding and silently fall back to a video icon for unsupported codecs. If `ffmpeg` and `ffprobe` are available in `PATH`, ordinary videos and `encrypt_files` also receive previews. Ordinary-file previews are disposable under `.privater-cache`; encrypted previews are embedded and authenticated in the `.enc` metadata.
+
+Video playback decrypts requested chunks in memory without creating a plaintext video file. Browser codec support varies. Browser and operating-system caches, swap, and crash dumps remain outside Privater's control. Upload preview generation does not write a plaintext video file; previews may be unavailable if browser decoding fails.
+
+Newly encrypted videos can store their frame dimensions and duration inside the encrypted metadata when the browser or FFprobe can read them. The player offers subtitle tracks exposed by the browser; embedded subtitle support varies by browser, container, and codec.
+
+For a separate WebVTT subtitle, place `video-name.vtt` in the same vault folder as `video-name.mp4`. Either file may be encrypted; matching uses their original names. The player loads the subtitle in memory and enables it by default.
+
+For MP4/MOV videos, the player also reads embedded `tx3g`/`mov_text` and `wvtt` subtitle tracks with MP4Box.js. Choose a track in the player; a same-name WebVTT file takes precedence when available. Embedded subtitle extraction uses authenticated range reads and does not intentionally write plaintext files. Image-based subtitles, TTML, fragmented MP4 subtitle tracks, and other containers are not currently supported by this extractor.
 
 See [CLI documentation](doc/CLI.md), [API documentation](doc/API.md), and [architecture](doc/ARCHITECT.md).
 

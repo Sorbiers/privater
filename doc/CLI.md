@@ -15,6 +15,10 @@ Options:
 - `--no-open`: suppress automatic browser launch.
 - `--read-only`: disable uploads, edits, encryption-state changes, moves, and deletes.
 - `--hide-filenames`: use a deterministic 24-hex-character physical name for new encrypted containers.
+- `--phone`: enable LAN phone pairing and Chromecast; unlock locally on the laptop first.
+- `--session-code <four digits>`: choose the one-time phone pairing code; otherwise a random code is printed. Requires `--phone`.
+
+Phone mode listens on all IPv4 interfaces and prints the phone URL and pairing code. The code expires after ten minutes or five incorrect attempts and can be used once. Phone traffic and Chromecast media are unencrypted HTTP; use only a trusted local network. Locking the vault revokes active casting. A phone cannot unlock the vault; unlock it on the laptop.
 
 The vault folder must already exist. Subfolder navigation remains constrained below this initial root.
 

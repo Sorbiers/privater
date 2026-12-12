@@ -1,4 +1,4 @@
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
 use anyhow::{Context, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -30,6 +30,15 @@ pub struct Metadata {
     pub thumbnail_jpeg: Option<Vec<u8>>,
     #[serde(default)]
     pub contact_sheet_jpeg: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_seconds: f64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,6 +192,97 @@ pub fn decrypt_metadata(root: &[u8; 32], bytes: &[u8]) -> Result<Metadata> {
     Ok(serde_json::from_slice(&plain)?)
 }
 
+/// Authenticate metadata and the requested content chunks without reading the full container.
+pub fn decrypt_range<R: Read + Seek>(
+    root: &[u8; 32],
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> Result<Vec<u8>> {
+    let mut prefix = [0u8; 12];
+    reader.read_exact(&mut prefix)?;
+    anyhow::ensure!(&prefix[..8] == MAGIC, "not a Privater file");
+    let len = u32::from_le_bytes(prefix[8..].try_into()?) as usize;
+    anyhow::ensure!(len <= MAX_HEADER, "invalid header size");
+    let mut header_bytes = vec![0; len];
+    reader.read_exact(&mut header_bytes)?;
+    let header: Header = serde_json::from_slice(&header_bytes)?;
+    anyhow::ensure!(
+        header.version == FORMAT_VERSION && header.chunk_size as usize == CHUNK,
+        "unsupported format"
+    );
+    anyhow::ensure!(
+        header.metadata_ciphertext_size as usize <= MAX_META + 16,
+        "invalid metadata size"
+    );
+    anyhow::ensure!(
+        header.chunk_count == header.plaintext_size.div_ceil(CHUNK as u64)
+            && header.chunk_count <= u32::MAX as u64,
+        "invalid chunk count"
+    );
+    let mut encrypted_meta = vec![0; header.metadata_ciphertext_size as usize];
+    reader.read_exact(&mut encrypted_meta)?;
+    let metadata_key = derive_key(root, &header.file_id, b"privater metadata v1")?;
+    let metadata_cipher = XChaCha20Poly1305::new_from_slice(metadata_key.as_ref())?;
+    let metadata = metadata_cipher
+        .decrypt(
+            &nonce(&header.nonce_seed, 0, 0),
+            Payload {
+                msg: &encrypted_meta,
+                aad: &header_bytes,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("metadata authentication failed"))?;
+    let metadata: Metadata = serde_json::from_slice(&metadata)?;
+    anyhow::ensure!(
+        metadata.size == header.plaintext_size && start <= end && end < header.plaintext_size,
+        "invalid range"
+    );
+    let data_start = 12u64 + len as u64 + header.metadata_ciphertext_size as u64;
+    let expected_len = data_start
+        .checked_add(header.plaintext_size)
+        .and_then(|x| x.checked_add(header.chunk_count * 20))
+        .context("invalid size")?;
+    anyhow::ensure!(
+        reader.seek(SeekFrom::End(0))? == expected_len,
+        "invalid container length"
+    );
+    let content_key = derive_key(root, &header.file_id, b"privater content v1")?;
+    let cipher = XChaCha20Poly1305::new_from_slice(content_key.as_ref())?;
+    let mut output = Vec::with_capacity((end - start + 1) as usize);
+    for index in start / CHUNK as u64..=end / CHUNK as u64 {
+        reader.seek(SeekFrom::Start(data_start + index * (CHUNK as u64 + 20)))?;
+        let mut len_bytes = [0u8; 4];
+        reader.read_exact(&mut len_bytes)?;
+        let plaintext_len =
+            (header.plaintext_size - index * CHUNK as u64).min(CHUNK as u64) as usize;
+        anyhow::ensure!(
+            u32::from_le_bytes(len_bytes) as usize == plaintext_len + 16,
+            "invalid chunk size"
+        );
+        let mut encrypted = vec![0; plaintext_len + 16];
+        reader.read_exact(&mut encrypted)?;
+        let mut aad = header_bytes.clone();
+        aad.extend_from_slice(&(index as u32).to_le_bytes());
+        let plain = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &nonce(&header.nonce_seed, 1, index as u32),
+                    Payload {
+                        msg: &encrypted,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| anyhow::anyhow!("chunk authentication failed"))?,
+        );
+        let base = index * CHUNK as u64;
+        let from = start.saturating_sub(base) as usize;
+        let to = ((end - base + 1) as usize).min(plain.len());
+        output.extend_from_slice(&plain[from..to]);
+    }
+    Ok(output)
+}
+
 pub fn decrypt(root: &[u8; 32], bytes: &[u8]) -> Result<(Metadata, Vec<u8>)> {
     let (header, header_bytes, mut cursor) = parse(bytes)?;
     let mut encrypted_meta = vec![0; header.metadata_ciphertext_size as usize];
@@ -247,6 +347,7 @@ mod tests {
             imported_ms: 1,
             thumbnail_jpeg: None,
             contact_sheet_jpeg: None,
+            video: None,
         }
     }
 
@@ -259,6 +360,28 @@ mod tests {
         let wrong_salt = derive_master_key("correct horse", "other-vault").unwrap();
         assert!(decrypt(&wrong_pass, &encrypted).is_err());
         assert!(decrypt(&wrong_salt, &encrypted).is_err());
+    }
+
+    #[test]
+    fn video_metadata_round_trips_and_older_metadata_stays_readable() {
+        let old = serde_json::to_vec(&metadata()).unwrap();
+        assert!(serde_json::from_slice::<Metadata>(&old)
+            .unwrap()
+            .video
+            .is_none());
+        let mut video = metadata();
+        video.video = Some(VideoInfo {
+            width: 1920,
+            height: 1080,
+            duration_seconds: 18.5,
+        });
+        let root = derive_master_key("pass", "salt").unwrap();
+        let encrypted = encrypt(&root, &video, b"hello").unwrap();
+        let info = decrypt_metadata(&root, &encrypted).unwrap().video.unwrap();
+        assert_eq!(
+            (info.width, info.height, info.duration_seconds),
+            (1920, 1080, 18.5)
+        );
     }
 
     #[test]
@@ -280,5 +403,39 @@ mod tests {
         let last = encrypted.len() - 1;
         encrypted[last] ^= 1;
         assert!(decrypt(&root, &encrypted).is_err());
+    }
+
+    #[test]
+    fn range_reads_authenticate_each_chunk_and_handle_boundaries() {
+        let root = derive_master_key("pass", "salt").unwrap();
+        let data: Vec<u8> = (0..CHUNK + 100).map(|i| (i % 251) as u8).collect();
+        let mut meta = metadata();
+        meta.size = data.len() as u64;
+        let encrypted = encrypt(&root, &meta, &data).unwrap();
+        let start = CHUNK - 20;
+        let end = CHUNK + 30;
+        assert_eq!(
+            decrypt_range(
+                &root,
+                &mut Cursor::new(&encrypted),
+                start as u64,
+                end as u64
+            )
+            .unwrap(),
+            data[start..=end]
+        );
+        let mut damaged = encrypted.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        assert!(
+            decrypt_range(&root, &mut Cursor::new(&damaged), CHUNK as u64, end as u64).is_err()
+        );
+        assert!(decrypt_range(
+            &root,
+            &mut Cursor::new(&encrypted),
+            data.len() as u64,
+            data.len() as u64
+        )
+        .is_err());
     }
 }

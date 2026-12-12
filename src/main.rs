@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    io::{Cursor, Write},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,8 +18,8 @@ use axum::{
 };
 use clap::Parser;
 use image::ImageFormat;
-use privater::container::{self, Metadata};
-use privater::video::{cached_video_previews, video_previews_from_bytes};
+use privater::container::{self, Metadata, VideoInfo};
+use privater::video::{cached_video_previews, probe_video_info};
 use rand::{distr::Alphanumeric, Rng};
 use rayon::prelude::*;
 use rust_embed::Embed;
@@ -30,6 +30,8 @@ use tower_http::{catch_panic::CatchPanicLayer, trace::TraceLayer};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 use zip::{write::SimpleFileOptions, ZipWriter};
+
+mod casting;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Local-first encrypted file gallery")]
@@ -55,6 +57,12 @@ struct Cli {
     /// Store files under deterministic hashed names instead of visible original names.
     #[arg(long)]
     hide_filenames: bool,
+    /// Enable phone access and casting on the trusted local network.
+    #[arg(long)]
+    phone: bool,
+    /// Four-digit one-time phone pairing code (requires --phone).
+    #[arg(long, requires = "phone")]
+    session_code: Option<String>,
 }
 
 #[derive(Clone)]
@@ -67,6 +75,18 @@ struct AppState {
     salt: Arc<Zeroizing<String>>,
     master_key: Arc<RwLock<Option<Zeroizing<[u8; 32]>>>>,
     cache: Arc<RwLock<HashMap<String, CachedEntry>>>,
+    playback: Arc<RwLock<HashMap<String, (String, std::time::Instant)>>>,
+    probes: Arc<RwLock<HashMap<String, (String, std::time::Instant)>>>,
+    pairing: Arc<std::sync::Mutex<Pairing>>,
+    cast: Arc<casting::CastState>,
+}
+
+struct Pairing {
+    enabled: bool,
+    code: String,
+    expires: std::time::Instant,
+    failures: u8,
+    phone_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -89,6 +109,8 @@ struct Status {
     read_only: bool,
     vault_name: String,
     folder_title: Option<String>,
+    cast_enabled: bool,
+    can_unlock: bool,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +131,7 @@ struct FileItem {
     has_contact_sheet: bool,
     decryption_failed: bool,
     encrypted: bool,
+    video: Option<VideoInfo>,
 }
 
 #[derive(Serialize)]
@@ -229,6 +252,17 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     anyhow::ensure!(!cli.salt.is_empty(), "salt is required");
+    anyhow::ensure!(
+        !cli.phone || cli.address.is_loopback() || cli.address.is_unspecified(),
+        "--phone requires the default address or 0.0.0.0 so the laptop can unlock over loopback"
+    );
+    let pair_code = cli
+        .session_code
+        .unwrap_or_else(|| format!("{:04}", rand::rng().random_range(0..10000)));
+    anyhow::ensure!(
+        pair_code.len() == 4 && pair_code.bytes().all(|c| c.is_ascii_digit()),
+        "session code must be exactly four digits"
+    );
     let folder = cli
         .folder
         .canonicalize()
@@ -251,9 +285,26 @@ async fn main() -> Result<()> {
         salt: Arc::new(Zeroizing::new(cli.salt)),
         master_key: Arc::new(RwLock::new(None)),
         cache: Arc::new(RwLock::new(HashMap::new())),
+        playback: Arc::new(RwLock::new(HashMap::new())),
+        probes: Arc::new(RwLock::new(HashMap::new())),
+        pairing: Arc::new(std::sync::Mutex::new(Pairing {
+            enabled: cli.phone,
+            code: pair_code.clone(),
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(600),
+            failures: 0,
+            phone_token: None,
+        })),
+        cast: Arc::new(casting::CastState::new(cli.phone)),
     };
     let app = Router::new()
         .route("/api/status", get(status))
+        .route("/api/pair", post(pair_phone).layer(DefaultBodyLimit::max(1024)))
+        .route("/api/cast/devices", get(casting::devices))
+        .route("/api/cast/start", post(casting::start).layer(DefaultBodyLimit::max(6 * 1024 * 1024)))
+        .route("/api/cast/control", post(casting::control))
+        .route("/api/cast/status", get(casting::status))
+        .route("/cast/media", get(casting::media).options(casting::preflight))
+        .route("/cast/subtitles", get(casting::subtitles).options(casting::preflight))
         .route("/api/unlock", post(unlock))
         .route("/api/lock", post(lock))
         .route("/api/refresh", post(refresh))
@@ -269,6 +320,18 @@ async fn main() -> Result<()> {
         .route("/api/files/{id}/thumbnail", get(thumbnail))
         .route("/api/files/{id}/contact-sheet", get(contact_sheet))
         .route("/api/files/{id}/content", get(content))
+        .route("/api/files/{id}/subtitles", get(video_subtitles))
+        .route("/api/files/{id}/cast-probe", get(casting::inspect))
+        .route(
+            "/api/files/{id}/playback",
+            post(start_playback)
+                .delete(stop_playback)
+                .get(playback_content),
+        )
+        .route(
+            "/api/files/{id}/probe",
+            post(start_probe).delete(stop_probe).get(probe_content),
+        )
         .route("/api/files/{id}/download", get(download_one))
         .route("/api/files/{id}/text", get(text_get).put(text_put))
         .route("/api/files/{id}/transform", post(transform_file))
@@ -276,13 +339,27 @@ async fn main() -> Result<()> {
         .fallback(get(frontend))
         .layer(DefaultBodyLimit::max(1024 * 1024 * 1024))
         .layer(CatchPanicLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<Body>| tracing::info_span!("http", method = %request.method(), path = %request.uri().path())))
         .with_state(state.clone());
-    let listener = TcpListener::bind((cli.address, cli.port))
+    let bind_address = if cli.phone {
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    } else {
+        cli.address
+    };
+    let listener = TcpListener::bind((bind_address, cli.port))
         .await
         .context("failed to bind HTTP server")?;
     let bound = listener.local_addr()?;
-    let url = format!("http://{bound}/?token={token}");
+    state
+        .cast
+        .port
+        .store(bound.port(), std::sync::atomic::Ordering::Relaxed);
+    let local_address = if bound.ip().is_unspecified() {
+        std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), bound.port())
+    } else {
+        bound
+    };
+    let url = format!("http://{local_address}/?token={token}");
     info!(%bound, "Privater started");
     if !cli.no_open {
         if let Err(error) = webbrowser::open(&url) {
@@ -290,10 +367,29 @@ async fn main() -> Result<()> {
         }
     }
     println!("Privater: {url}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server failed")
+    if cli.phone {
+        println!("Phone pairing code: {pair_code} (valid for 10 minutes; unlock locally first)");
+        let lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .ok()
+            .and_then(|socket| {
+                socket.connect("192.0.2.1:80").ok()?;
+                Some(socket.local_addr().ok()?.ip())
+            });
+        println!(
+            "On your phone, open http://{}:{} (HTTP is visible on your trusted network).",
+            lan_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "<laptop-LAN-IP>".into()),
+            bound.port()
+        );
+    }
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("HTTP server failed")
 }
 
 fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
@@ -301,7 +397,57 @@ fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|v| v == state.token.as_str())
+        .is_some_and(|v| {
+            v == state.token.as_str()
+                || state
+                    .pairing
+                    .lock()
+                    .ok()
+                    .and_then(|pairing| pairing.phone_token.clone())
+                    .is_some_and(|token| token == v)
+        })
+}
+
+#[derive(Deserialize)]
+struct PairRequest {
+    code: String,
+}
+
+async fn pair_phone(State(state): State<AppState>, Json(body): Json<PairRequest>) -> Response {
+    let key = state.master_key.read().await;
+    if key.is_none() {
+        return (StatusCode::LOCKED, "Unlock the vault on the laptop first").into_response();
+    }
+    let Ok(mut pairing) = state.pairing.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if !pairing.enabled
+        || pairing.expires <= std::time::Instant::now()
+        || pairing.phone_token.is_some()
+        || pairing.failures >= 5
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Pairing expired or unavailable; restart Privater",
+        )
+            .into_response();
+    }
+    if body.code != pairing.code {
+        pairing.failures += 1;
+        return (StatusCode::UNAUTHORIZED, "Incorrect pairing code").into_response();
+    }
+    let token: String = rand::rng()
+        .sample_iter(&Alphanumeric)
+        .take(64)
+        .map(char::from)
+        .collect();
+    pairing.phone_token = Some(token.clone());
+    pairing.code.clear();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"token":token})),
+    )
+        .into_response()
 }
 
 fn unauthorized() -> Response {
@@ -430,6 +576,7 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                                 has_contact_sheet: contact_sheet_jpeg.is_some(),
                                 decryption_failed: false,
                                 encrypted: false,
+                                video: None,
                             },
                             thumbnail_jpeg,
                             contact_sheet_jpeg,
@@ -457,6 +604,7 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                             has_contact_sheet: metadata.contact_sheet_jpeg.is_some(),
                             decryption_failed: false,
                             encrypted: true,
+                            video: metadata.video,
                         },
                         metadata.thumbnail_jpeg,
                         metadata.contact_sheet_jpeg,
@@ -488,6 +636,7 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                             has_contact_sheet: false,
                             decryption_failed: true,
                             encrypted: true,
+                            video: None,
                         },
                         None,
                         None,
@@ -549,6 +698,12 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         read_only: state.read_only,
         vault_name,
         folder_title,
+        cast_enabled: state.cast.enabled(),
+        can_unlock: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|v| v == state.token.as_str()),
     })
     .into_response()
 }
@@ -558,7 +713,12 @@ async fn unlock(
     headers: HeaderMap,
     Json(body): Json<UnlockRequest>,
 ) -> Response {
-    if !authorized(&headers, &state) {
+    if !headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|v| v == state.token.as_str())
+    {
         return unauthorized();
     }
     if body.passphrase.is_empty() {
@@ -580,6 +740,12 @@ async fn lock(State(state): State<AppState>, headers: HeaderMap) -> Response {
         return unauthorized();
     }
     *state.master_key.write().await = None;
+    state.cast.stop().await;
+    if let Ok(mut pairing) = state.pairing.lock() {
+        pairing.enabled = false;
+    }
+    state.playback.write().await.clear();
+    state.probes.write().await.clear();
     state.cache.write().await.clear();
     StatusCode::NO_CONTENT.into_response()
 }
@@ -638,6 +804,7 @@ fn save_folder_title(folder: &Path, root: &[u8; 32], title: &str) -> Result<()> 
             .as_millis() as u64,
         thumbnail_jpeg: None,
         contact_sheet_jpeg: None,
+        video: None,
     };
     let encrypted = container::encrypt(root, &metadata, &plaintext)?;
     let path = folder.join(FOLDER_META_FILENAME);
@@ -945,6 +1112,7 @@ async fn upload(
     let mut count = 0usize;
     let mut video_thumbnails: HashMap<String, Vec<u8>> = HashMap::new();
     let mut video_contact_sheets: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut video_info: HashMap<String, VideoInfo> = HashMap::new();
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
@@ -954,6 +1122,29 @@ async fn upload(
                 return (StatusCode::BAD_REQUEST, "invalid multipart upload").into_response();
             }
         };
+        if field.name() == Some("video_info") {
+            let filename = safe_name(field.file_name().unwrap_or("file"));
+            let bytes = match field.bytes().await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return (StatusCode::BAD_REQUEST, "invalid video metadata").into_response()
+                }
+            };
+            if bytes.len() <= 1024 {
+                if let Ok(info) = serde_json::from_slice::<VideoInfo>(&bytes) {
+                    if info.width > 0
+                        && info.height > 0
+                        && info.width <= 65535
+                        && info.height <= 65535
+                        && info.duration_seconds.is_finite()
+                        && info.duration_seconds > 0.0
+                    {
+                        video_info.insert(filename, info);
+                    }
+                }
+            }
+            continue;
+        }
         if matches!(
             field.name(),
             Some("video_thumbnail" | "video_contact_sheet")
@@ -1007,19 +1198,6 @@ async fn upload(
         };
         let browser_thumbnail = video_thumbnails.remove(&requested_name);
         let browser_contact_sheet = video_contact_sheets.remove(&requested_name);
-        let ffmpeg_previews = if mime.starts_with("video/")
-            && (browser_thumbnail.is_none() || browser_contact_sheet.is_none())
-        {
-            let previews = video_previews_from_bytes(&data);
-            if previews.is_some() {
-                info!(filename = %requested_name, "generated missing upload preview with ffmpeg");
-            } else {
-                warn!(filename = %requested_name, "browser preview missing and ffmpeg fallback failed");
-            }
-            previews
-        } else {
-            None
-        };
         let meta = Metadata {
             filename: name.clone(),
             mime: mime.clone(),
@@ -1031,17 +1209,17 @@ async fn upload(
             thumbnail_jpeg: if mime.starts_with("image/") {
                 make_thumbnail(&data)
             } else if mime.starts_with("video/") {
-                browser_thumbnail.or_else(|| {
-                    ffmpeg_previews
-                        .as_ref()
-                        .map(|preview| preview.thumbnail_jpeg.clone())
-                })
+                browser_thumbnail
             } else {
                 None
             },
             contact_sheet_jpeg: if mime.starts_with("video/") {
                 browser_contact_sheet
-                    .or_else(|| ffmpeg_previews.map(|preview| preview.contact_sheet_jpeg))
+            } else {
+                None
+            },
+            video: if mime.starts_with("video/") {
+                video_info.remove(&requested_name)
             } else {
                 None
             },
@@ -1102,6 +1280,7 @@ async fn upload(
             has_contact_sheet: meta.contact_sheet_jpeg.is_some(),
             decryption_failed: false,
             encrypted: true,
+            video: meta.video.clone(),
         };
         state.cache.write().await.insert(
             id,
@@ -1176,6 +1355,7 @@ async fn decrypted(state: &AppState, id: &str) -> Result<(Metadata, Vec<u8>)> {
                 imported_ms: entry.item.imported_ms,
                 thumbnail_jpeg: entry.thumbnail_jpeg,
                 contact_sheet_jpeg: entry.contact_sheet_jpeg,
+                video: None,
             },
             bytes,
         ))
@@ -1367,6 +1547,11 @@ async fn transform_file(
                 imported_ms: entry.item.imported_ms,
                 thumbnail_jpeg: entry.thumbnail_jpeg.clone(),
                 contact_sheet_jpeg: entry.contact_sheet_jpeg.clone(),
+                video: if entry.item.mime.starts_with("video/") {
+                    probe_video_info(&entry.path)
+                } else {
+                    None
+                },
             };
             let destination = storage_path(folder, &metadata.filename, state.hide_filenames);
             anyhow::ensure!(!destination.exists(), "destination already exists");
@@ -1465,6 +1650,286 @@ async fn content(
     match decrypted(&state, &id).await {
         Ok((m, b)) => bytes_response(b, &m.mime, None),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn video_subtitles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return unauthorized();
+    }
+    let key = state.master_key.read().await;
+    let Some(root) = key.as_ref() else {
+        return StatusCode::LOCKED.into_response();
+    };
+    let subtitle = {
+        let cache = state.cache.read().await;
+        let Some(video) = cache.get(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !video.item.mime.starts_with("video/") || video.item.decryption_failed {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let Some(stem) = Path::new(&video.item.filename)
+            .file_stem()
+            .and_then(|value| value.to_str())
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let wanted = format!("{stem}.vtt");
+        let mut matches = cache.values().filter(|candidate| {
+            candidate.path.parent() == video.path.parent()
+                && !candidate.item.decryption_failed
+                && candidate.item.filename.eq_ignore_ascii_case(&wanted)
+        });
+        let Some(subtitle) = matches.next() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if matches.next().is_some() {
+            return (StatusCode::CONFLICT, "Multiple matching subtitle files").into_response();
+        }
+        if subtitle.item.size > MAX_TEXT_BYTES as u64 {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Subtitle file is too large").into_response();
+        }
+        subtitle.clone()
+    };
+    let result = (|| -> Result<Vec<u8>> {
+        let mut file = std::fs::File::open(&subtitle.path)?;
+        anyhow::ensure!(
+            file.metadata()?.len() <= 16 * 1024 * 1024,
+            "subtitle container is too large"
+        );
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if subtitle.encrypted {
+            Ok(container::decrypt(root, &bytes)?.1)
+        } else {
+            Ok(bytes)
+        }
+    })();
+    match result {
+        Ok(bytes) if bytes.len() <= MAX_TEXT_BYTES && std::str::from_utf8(&bytes).is_ok() => {
+            bytes_response(bytes, "text/vtt; charset=utf-8", None)
+        }
+        Ok(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Subtitle file is too large or not valid UTF-8",
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Subtitle file could not be read or decrypted",
+        )
+            .into_response(),
+    }
+}
+
+fn probe_state(state: &AppState) -> AppState {
+    let mut state = state.clone();
+    state.playback = state.probes.clone();
+    state
+}
+
+fn probe_cookie_path(response: &mut Response, id: &str) {
+    if let Some(value) = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+    {
+        let value = value.replace(
+            &format!("/api/files/{id}/playback"),
+            &format!("/api/files/{id}/probe"),
+        );
+        if let Ok(value) = value.parse() {
+            response.headers_mut().insert(header::SET_COOKIE, value);
+        }
+    }
+}
+
+async fn start_probe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let mut response =
+        start_playback(State(probe_state(&state)), headers, AxumPath(id.clone())).await;
+    probe_cookie_path(&mut response, &id);
+    response
+}
+
+async fn stop_probe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let mut response =
+        stop_playback(State(probe_state(&state)), headers, AxumPath(id.clone())).await;
+    probe_cookie_path(&mut response, &id);
+    response
+}
+
+async fn probe_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    playback_content(State(probe_state(&state)), headers, AxumPath(id)).await
+}
+
+async fn start_playback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return unauthorized();
+    }
+    let key = state.master_key.read().await;
+    if key.is_none() {
+        return StatusCode::LOCKED.into_response();
+    }
+    let entry = state.cache.read().await.get(&id).cloned();
+    if !entry
+        .is_some_and(|entry| entry.item.mime.starts_with("video/") && !entry.item.decryption_failed)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let token: String = rand::rng()
+        .sample_iter(&Alphanumeric)
+        .take(64)
+        .map(char::from)
+        .collect();
+    let mut sessions = state.playback.write().await;
+    sessions.retain(|_, (_, expires)| *expires > std::time::Instant::now());
+    sessions.insert(
+        id.clone(),
+        (
+            token.clone(),
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        ),
+    );
+    Response::builder().status(StatusCode::NO_CONTENT)
+        .header(header::SET_COOKIE, format!("privater_playback={token}; HttpOnly; SameSite=Strict; Path=/api/files/{id}/playback; Max-Age=3600"))
+        .header(header::CACHE_CONTROL, "no-store").body(Body::empty()).unwrap()
+}
+
+async fn stop_playback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return unauthorized();
+    }
+    state.playback.write().await.remove(&id);
+    Response::builder().status(StatusCode::NO_CONTENT).header(header::SET_COOKIE, format!("privater_playback=; HttpOnly; SameSite=Strict; Path=/api/files/{id}/playback; Max-Age=0")).header(header::CACHE_CONTROL, "no-store").body(Body::empty()).unwrap()
+}
+
+fn playback_range(value: Option<&str>, size: u64) -> Option<(u64, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let (start, end) = if let Some(value) = value {
+        let (first, last) = value.strip_prefix("bytes=")?.split_once('-')?;
+        if last.contains(',') {
+            return None;
+        }
+        if first.is_empty() {
+            let suffix: u64 = last.parse().ok()?;
+            if suffix == 0 {
+                return None;
+            }
+            (size.saturating_sub(suffix), size - 1)
+        } else {
+            let start: u64 = first.parse().ok()?;
+            let end = if last.is_empty() {
+                size - 1
+            } else {
+                last.parse::<u64>().ok()?.min(size - 1)
+            };
+            (start, end)
+        }
+    } else {
+        (0, size - 1)
+    };
+    if start >= size || end < start {
+        return None;
+    }
+    Some((start, end.min(start.saturating_add(4 * 1024 * 1024 - 1))))
+}
+
+async fn playback_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let key = state.master_key.read().await;
+    let Some(root) = key.as_ref() else {
+        return StatusCode::LOCKED.into_response();
+    };
+    let cookie = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = cookie
+        .split(';')
+        .filter_map(|part| part.trim().strip_prefix("privater_playback="))
+        .next()
+        .unwrap_or("");
+    let allowed = state
+        .playback
+        .read()
+        .await
+        .get(&id)
+        .is_some_and(|(expected, expires)| {
+            expected == token && *expires > std::time::Instant::now()
+        });
+    if !allowed {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(entry) = state.cache.read().await.get(&id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let size = entry.item.size;
+    let requested = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let Some((start, end)) = playback_range(requested, size) else {
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .unwrap();
+    };
+    let result = (|| -> Result<Vec<u8>> {
+        let mut file = std::fs::File::open(&entry.path)?;
+        if entry.encrypted {
+            container::decrypt_range(root, &mut file, start, end)
+        } else {
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = vec![0; (end - start + 1) as usize];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        }
+    })();
+    match result {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, &entry.item.mime)
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .header(header::CACHE_CONTROL, "no-store, private")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap(),
+        Err(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Video could not be read or authenticated",
+        )
+            .into_response(),
     }
 }
 async fn download_one(
@@ -1692,6 +2157,7 @@ async fn download_many(
                         imported_ms: 0,
                         thumbnail_jpeg: None,
                         contact_sheet_jpeg: None,
+                        video: None,
                     },
                     raw,
                 )
@@ -1740,6 +2206,458 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod filename_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn phone_pairing_is_one_time_and_cannot_unlock() {
+        let folder = Arc::new(PathBuf::from("test-vault"));
+        let state = AppState {
+            folder: folder.clone(),
+            active_folder: Arc::new(RwLock::new((*folder).clone())),
+            read_only: false,
+            hide_filenames: false,
+            token: Arc::new("local-secret".into()),
+            salt: Arc::new(Zeroizing::new("salt".into())),
+            master_key: Arc::new(RwLock::new(None)),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            playback: Arc::new(RwLock::new(HashMap::new())),
+            probes: Arc::new(RwLock::new(HashMap::new())),
+            pairing: Arc::new(std::sync::Mutex::new(Pairing {
+                enabled: true,
+                code: "0042".into(),
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                failures: 0,
+                phone_token: None,
+            })),
+            cast: Arc::new(casting::CastState::new(false)),
+        };
+        assert_eq!(
+            pair_phone(
+                State(state.clone()),
+                Json(PairRequest {
+                    code: "0042".into()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::LOCKED
+        );
+        *state.master_key.write().await = Some(Zeroizing::new([7; 32]));
+        assert_eq!(
+            pair_phone(
+                State(state.clone()),
+                Json(PairRequest {
+                    code: "9999".into()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for _ in 0..4 {
+            assert_eq!(
+                pair_phone(
+                    State(state.clone()),
+                    Json(PairRequest {
+                        code: "9999".into()
+                    })
+                )
+                .await
+                .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            pair_phone(
+                State(state.clone()),
+                Json(PairRequest {
+                    code: "0042".into()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        {
+            let mut pairing = state.pairing.lock().unwrap();
+            pairing.failures = 0;
+            pairing.expires = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        }
+        assert_eq!(
+            pair_phone(
+                State(state.clone()),
+                Json(PairRequest {
+                    code: "0042".into()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        state.pairing.lock().unwrap().expires =
+            std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let result = pair_phone(
+            State(state.clone()),
+            Json(PairRequest {
+                code: "0042".into(),
+            }),
+        )
+        .await;
+        assert_eq!(result.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(result.into_body(), 1024)
+            .await
+            .unwrap();
+        let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(token.len() >= 32);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(authorized(&headers, &state));
+        assert_eq!(
+            pair_phone(
+                State(state.clone()),
+                Json(PairRequest {
+                    code: "0042".into()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            unlock(
+                State(state.clone()),
+                headers.clone(),
+                Json(UnlockRequest {
+                    passphrase: "ignored".into()
+                })
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            lock(State(state.clone()), headers.clone()).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(state.master_key.read().await.is_none());
+        assert!(authorized(&headers, &state));
+    }
+
+    #[tokio::test]
+    async fn playback_authentication_ranges_and_lock() {
+        let folder =
+            std::env::temp_dir().join(format!("privater-playback-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&folder).unwrap();
+        let root = container::derive_master_key("test passphrase", "test salt").unwrap();
+        let data = b"0123456789";
+        let metadata = Metadata {
+            filename: "video.mp4".into(),
+            mime: "video/mp4".into(),
+            size: data.len() as u64,
+            imported_ms: 0,
+            thumbnail_jpeg: None,
+            contact_sheet_jpeg: None,
+            video: None,
+        };
+        let plain = folder.join("plain.mp4");
+        let encrypted = folder.join("video.enc");
+        std::fs::write(&plain, data).unwrap();
+        std::fs::write(
+            &encrypted,
+            container::encrypt(&root, &metadata, data).unwrap(),
+        )
+        .unwrap();
+        let state = AppState {
+            folder: Arc::new(folder.clone()),
+            active_folder: Arc::new(RwLock::new(folder.clone())),
+            read_only: false,
+            hide_filenames: false,
+            token: Arc::new("test-token".into()),
+            salt: Arc::new(Zeroizing::new("test salt".into())),
+            master_key: Arc::new(RwLock::new(Some(root))),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            playback: Arc::new(RwLock::new(HashMap::new())),
+            probes: Arc::new(RwLock::new(HashMap::new())),
+            pairing: Arc::new(std::sync::Mutex::new(Pairing {
+                enabled: false,
+                code: String::new(),
+                expires: std::time::Instant::now(),
+                failures: 0,
+                phone_token: None,
+            })),
+            cast: Arc::new(casting::CastState::new(false)),
+        };
+        let mut authorization = HeaderMap::new();
+        authorization.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        for (id, path, encrypted) in [("plain", plain, false), ("encrypted", encrypted, true)] {
+            let item = FileItem {
+                id: id.into(),
+                filename: "video.mp4".into(),
+                storage_filename: "video.mp4".into(),
+                mime: "video/mp4".into(),
+                size: data.len() as u64,
+                imported_ms: 0,
+                has_thumbnail: false,
+                has_contact_sheet: false,
+                decryption_failed: false,
+                encrypted,
+                video: None,
+            };
+            state.cache.write().await.insert(
+                id.into(),
+                CachedEntry {
+                    path,
+                    item,
+                    thumbnail_jpeg: None,
+                    contact_sheet_jpeg: None,
+                    encrypted,
+                },
+            );
+            let mut inspect_headers = authorization.clone();
+            inspect_headers.insert(header::RANGE, "bytes=3-6".parse().unwrap());
+            let inspected =
+                casting::inspect(State(state.clone()), inspect_headers, AxumPath(id.into())).await;
+            assert_eq!(inspected.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                axum::body::to_bytes(inspected.into_body(), 1024)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"3456"
+            );
+            assert_eq!(
+                casting::inspect(State(state.clone()), HeaderMap::new(), AxumPath(id.into()))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                video_subtitles(
+                    State(state.clone()),
+                    authorization.clone(),
+                    AxumPath(id.into())
+                )
+                .await
+                .status(),
+                StatusCode::NOT_FOUND
+            );
+            let subtitle_bytes = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n";
+            let subtitle_path = folder.join(if encrypted {
+                "subtitle.enc"
+            } else {
+                "video.vtt"
+            });
+            let subtitle_metadata = Metadata {
+                filename: "video.vtt".into(),
+                mime: "text/vtt".into(),
+                size: subtitle_bytes.len() as u64,
+                imported_ms: 0,
+                thumbnail_jpeg: None,
+                contact_sheet_jpeg: None,
+                video: None,
+            };
+            let stored = if encrypted {
+                container::encrypt(
+                    state.master_key.read().await.as_ref().unwrap(),
+                    &subtitle_metadata,
+                    subtitle_bytes,
+                )
+                .unwrap()
+            } else {
+                subtitle_bytes.to_vec()
+            };
+            std::fs::write(&subtitle_path, stored).unwrap();
+            let subtitle_item = FileItem {
+                id: "subtitle".into(),
+                filename: "video.vtt".into(),
+                storage_filename: "subtitle".into(),
+                mime: "text/vtt".into(),
+                size: subtitle_bytes.len() as u64,
+                imported_ms: 0,
+                has_thumbnail: false,
+                has_contact_sheet: false,
+                decryption_failed: false,
+                encrypted,
+                video: None,
+            };
+            state.cache.write().await.insert(
+                "subtitle".into(),
+                CachedEntry {
+                    path: subtitle_path,
+                    item: subtitle_item,
+                    thumbnail_jpeg: None,
+                    contact_sheet_jpeg: None,
+                    encrypted,
+                },
+            );
+            assert_eq!(
+                video_subtitles(State(state.clone()), HeaderMap::new(), AxumPath(id.into()))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let subtitle = video_subtitles(
+                State(state.clone()),
+                authorization.clone(),
+                AxumPath(id.into()),
+            )
+            .await;
+            assert_eq!(subtitle.status(), StatusCode::OK);
+            assert_eq!(
+                subtitle.headers()[header::CONTENT_TYPE],
+                "text/vtt; charset=utf-8"
+            );
+            assert_eq!(
+                axum::body::to_bytes(subtitle.into_body(), 1024)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                subtitle_bytes
+            );
+            state.cache.write().await.remove("subtitle");
+            assert_eq!(
+                playback_content(State(state.clone()), HeaderMap::new(), AxumPath(id.into()))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let started = start_playback(
+                State(state.clone()),
+                authorization.clone(),
+                AxumPath(id.into()),
+            )
+            .await;
+            let cookie = started.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let mut request = HeaderMap::new();
+            request.insert(header::COOKIE, cookie.parse().unwrap());
+            request.insert(header::RANGE, "bytes=3-6".parse().unwrap());
+            let probe = start_probe(
+                State(state.clone()),
+                authorization.clone(),
+                AxumPath(id.into()),
+            )
+            .await;
+            let probe_cookie = probe.headers()[header::SET_COOKIE].to_str().unwrap();
+            assert!(probe_cookie.contains(&format!("Path=/api/files/{id}/probe")));
+            let mut probe_request = HeaderMap::new();
+            probe_request.insert(
+                header::COOKIE,
+                probe_cookie.split(';').next().unwrap().parse().unwrap(),
+            );
+            probe_request.insert(header::RANGE, "bytes=3-6".parse().unwrap());
+            assert_eq!(
+                probe_content(
+                    State(state.clone()),
+                    probe_request.clone(),
+                    AxumPath(id.into())
+                )
+                .await
+                .status(),
+                StatusCode::PARTIAL_CONTENT
+            );
+            stop_probe(
+                State(state.clone()),
+                authorization.clone(),
+                AxumPath(id.into()),
+            )
+            .await;
+            assert_eq!(
+                probe_content(State(state.clone()), probe_request, AxumPath(id.into()))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let response =
+                playback_content(State(state.clone()), request.clone(), AxumPath(id.into())).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 3-6/10");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 100)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"3456"
+            );
+            stop_playback(
+                State(state.clone()),
+                authorization.clone(),
+                AxumPath(id.into()),
+            )
+            .await;
+            assert_eq!(
+                playback_content(State(state.clone()), request, AxumPath(id.into()))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let issued = start_playback(
+            State(state.clone()),
+            authorization.clone(),
+            AxumPath("plain".into()),
+        )
+        .await;
+        let issued_cookie = issued.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        lock(State(state.clone()), authorization.clone()).await;
+        let restored_key = container::derive_master_key("test passphrase", "test salt").unwrap();
+        *state.master_key.write().await = Some(restored_key);
+        let mut stale_request = HeaderMap::new();
+        stale_request.insert(header::COOKIE, issued_cookie.parse().unwrap());
+        assert_eq!(
+            playback_content(
+                State(state.clone()),
+                stale_request,
+                AxumPath("plain".into())
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        lock(State(state.clone()), authorization.clone()).await;
+        assert_eq!(
+            start_playback(
+                State(state.clone()),
+                authorization,
+                AxumPath("plain".into())
+            )
+            .await
+            .status(),
+            StatusCode::LOCKED
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn playback_ranges_handle_seeks_suffixes_and_invalid_inputs() {
+        assert_eq!(playback_range(Some("bytes=10-19"), 100), Some((10, 19)));
+        assert_eq!(playback_range(Some("bytes=95-"), 100), Some((95, 99)));
+        assert_eq!(playback_range(Some("bytes=-5"), 100), Some((95, 99)));
+        assert_eq!(playback_range(Some("bytes=100-"), 100), None);
+        assert_eq!(playback_range(Some("bytes=5-4"), 100), None);
+        assert_eq!(playback_range(Some("bytes=0-1,4-5"), 100), None);
+        assert_eq!(playback_range(None, 0), None);
+        assert_eq!(
+            playback_range(Some("bytes=0-"), 10_000_000),
+            Some((0, 4 * 1024 * 1024 - 1))
+        );
+    }
 
     #[test]
     fn hidden_names_are_short_deterministic_and_case_insensitive() {
