@@ -150,6 +150,7 @@ fn encrypt_one(
     } else {
         None
     };
+    let is_3mf = privater::threemf::is_3mf(&resolved_name);
     let metadata = Metadata {
         filename: resolved_name,
         mime: mime.clone(),
@@ -158,7 +159,9 @@ fn encrypt_one(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64,
-        thumbnail_jpeg: if mime.starts_with("image/") {
+        thumbnail_jpeg: if is_3mf {
+            privater::threemf::thumbnail(Cursor::new(&plaintext))
+        } else if mime.starts_with("image/") {
             thumbnail(&plaintext)
         } else {
             video_previews

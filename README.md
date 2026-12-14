@@ -19,6 +19,8 @@ Privater 3.1.0 is a local-first file gallery launched from a command line. It di
 - Video gallery thumbnails and 4×4 contact sheets, generated in-browser during upload
 - Optional FFmpeg/FFprobe previews for ordinary videos and batch CLI encryption
 - In-browser video playback with authenticated, seekable decryption
+- PDF first-page thumbnails and in-browser preview with page navigation and zoom
+- Embedded 3MF thumbnails for plain and encrypted files
 - Batch `encrypt_files` and `decrypt_files` commands
 
 ## Requirements

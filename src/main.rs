@@ -550,7 +550,9 @@ fn index_vault(folder: &Path, root: &[u8; 32]) -> Result<HashMap<String, CachedE
                     } else {
                         None
                     };
-                    let thumbnail_jpeg = if mime.starts_with("image/") {
+                    let thumbnail_jpeg = if privater::threemf::is_3mf(&filename) {
+                        std::fs::File::open(path).ok().and_then(privater::threemf::thumbnail)
+                    } else if mime.starts_with("image/") {
                         std::fs::read(path)
                             .ok()
                             .and_then(|bytes| make_thumbnail(&bytes))
@@ -1111,6 +1113,7 @@ async fn upload(
     info!(content_length, folder = %folder.display(), "upload request started");
     let mut count = 0usize;
     let mut video_thumbnails: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut pdf_thumbnails: HashMap<String, Vec<u8>> = HashMap::new();
     let mut video_contact_sheets: HashMap<String, Vec<u8>> = HashMap::new();
     let mut video_info: HashMap<String, VideoInfo> = HashMap::new();
     loop {
@@ -1147,7 +1150,7 @@ async fn upload(
         }
         if matches!(
             field.name(),
-            Some("video_thumbnail" | "video_contact_sheet")
+            Some("video_thumbnail" | "video_contact_sheet" | "pdf_thumbnail")
         ) {
             let kind = field.name().unwrap_or_default().to_owned();
             let filename = safe_name(field.file_name().unwrap_or("file"));
@@ -1159,13 +1162,15 @@ async fn upload(
                         .into_response();
                 }
             };
-            let limit = if kind == "video_thumbnail" {
+            let limit = if kind == "video_thumbnail" || kind == "pdf_thumbnail" {
                 256 * 1024
             } else {
                 1024 * 1024
             };
             if bytes.len() <= limit && image::load_from_memory(&bytes).is_ok() {
-                if kind == "video_thumbnail" {
+                if kind == "pdf_thumbnail" {
+                    pdf_thumbnails.insert(filename, bytes.to_vec());
+                } else if kind == "video_thumbnail" {
                     video_thumbnails.insert(filename, bytes.to_vec());
                 } else {
                     video_contact_sheets.insert(filename, bytes.to_vec());
@@ -1197,6 +1202,7 @@ async fn upload(
             }
         };
         let browser_thumbnail = video_thumbnails.remove(&requested_name);
+        let pdf_thumbnail = pdf_thumbnails.remove(&requested_name);
         let browser_contact_sheet = video_contact_sheets.remove(&requested_name);
         let meta = Metadata {
             filename: name.clone(),
@@ -1206,10 +1212,14 @@ async fn upload(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
-            thumbnail_jpeg: if mime.starts_with("image/") {
+            thumbnail_jpeg: if privater::threemf::is_3mf(&requested_name) {
+                privater::threemf::thumbnail(std::io::Cursor::new(&data))
+            } else if mime.starts_with("image/") {
                 make_thumbnail(&data)
             } else if mime.starts_with("video/") {
                 browser_thumbnail
+            } else if mime == "application/pdf" || requested_name.to_ascii_lowercase().ends_with(".pdf") {
+                pdf_thumbnail
             } else {
                 None
             },
@@ -1613,14 +1623,33 @@ async fn thumbnail(
     if !authorized(&headers, &state) {
         return unauthorized();
     }
-    state
-        .cache
-        .read()
-        .await
-        .get(&id)
-        .and_then(|entry| entry.thumbnail_jpeg.clone())
-        .map(|bytes| bytes_response(bytes, "image/jpeg", None))
-        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+    let Some(entry) = state.cache.read().await.get(&id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(bytes) = entry.thumbnail_jpeg {
+        return bytes_response(bytes, "image/jpeg", None);
+    }
+    if !privater::threemf::is_3mf(&entry.item.filename) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let key = state.master_key.read().await;
+    let Some(root) = key.as_ref() else { return StatusCode::LOCKED.into_response(); };
+    let thumbnail = if entry.encrypted {
+        std::fs::read(&entry.path).ok().and_then(|bytes| container::decrypt(root, &bytes).ok()).and_then(|(_, plaintext)| {
+            let plaintext = Zeroizing::new(plaintext);
+            privater::threemf::thumbnail(std::io::Cursor::new(&*plaintext))
+        })
+    } else {
+        std::fs::File::open(&entry.path).ok().and_then(privater::threemf::thumbnail)
+    };
+    if let Some(bytes) = thumbnail {
+        if let Some(cached) = state.cache.write().await.get_mut(&id) {
+            if cached.path == entry.path { cached.thumbnail_jpeg = Some(bytes.clone()); cached.item.has_thumbnail = true; }
+        }
+        bytes_response(bytes, "image/jpeg", None)
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 async fn contact_sheet(
     State(state): State<AppState>,
@@ -2206,6 +2235,80 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod filename_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn existing_encrypted_3mf_thumbnail_is_extracted_without_rewriting_file() {
+        let folder = std::env::temp_dir().join(format!("privater-3mf-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&folder).unwrap();
+        let root = Zeroizing::new([23u8; 32]);
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 4).write_to(&mut png, ImageFormat::Png).unwrap();
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        archive.start_file("Metadata/thumbnail.png", SimpleFileOptions::default()).unwrap();
+        archive.write_all(png.get_ref()).unwrap();
+        let model = archive.finish().unwrap().into_inner();
+        let metadata = Metadata { filename: "model.3mf".into(), mime: "application/octet-stream".into(), size: model.len() as u64, imported_ms: 0, thumbnail_jpeg: None, contact_sheet_jpeg: None, video: None };
+        let original = container::encrypt(&root, &metadata, &model).unwrap();
+        let path = folder.join("model.3mf.enc");
+        std::fs::write(&path, &original).unwrap();
+        let state = AppState {
+            folder: Arc::new(folder.clone()), active_folder: Arc::new(RwLock::new(folder.clone())), read_only: false, hide_filenames: false,
+            token: Arc::new("local".into()), salt: Arc::new(Zeroizing::new("salt".into())), master_key: Arc::new(RwLock::new(Some(root))),
+            cache: Arc::new(RwLock::new(HashMap::new())), playback: Arc::new(RwLock::new(HashMap::new())), probes: Arc::new(RwLock::new(HashMap::new())),
+            pairing: Arc::new(std::sync::Mutex::new(Pairing { enabled: false, code: String::new(), expires: std::time::Instant::now(), failures: 0, phone_token: None })), cast: Arc::new(casting::CastState::new(false)),
+        };
+        let item = FileItem { id: "model".into(), filename: "model.3mf".into(), storage_filename: "model.3mf.enc".into(), mime: metadata.mime, size: model.len() as u64, imported_ms: 0, has_thumbnail: false, has_contact_sheet: false, decryption_failed: false, encrypted: true, video: None };
+        state.cache.write().await.insert("model".into(), CachedEntry { path: path.clone(), item, thumbnail_jpeg: None, contact_sheet_jpeg: None, encrypted: true });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer local".parse().unwrap());
+        let result = thumbnail(State(state.clone()), headers, AxumPath("model".into())).await;
+        assert_eq!(result.status(), StatusCode::OK);
+        assert!(image::load_from_memory(&axum::body::to_bytes(result.into_body(), 1024 * 1024).await.unwrap()).is_ok());
+        assert!(state.cache.read().await["model"].item.has_thumbnail);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pdf_upload_keeps_thumbnail_inside_encrypted_container() {
+        use axum::extract::FromRequest;
+        let folder = std::env::temp_dir().join(format!("privater-pdf-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&folder).unwrap();
+        let root = Zeroizing::new([19u8; 32]);
+        let state = AppState {
+            folder: Arc::new(folder.clone()), active_folder: Arc::new(RwLock::new(folder.clone())),
+            read_only: false, hide_filenames: false, token: Arc::new("local".into()),
+            salt: Arc::new(Zeroizing::new("salt".into())), master_key: Arc::new(RwLock::new(Some(root.clone()))),
+            cache: Arc::new(RwLock::new(HashMap::new())), playback: Arc::new(RwLock::new(HashMap::new())),
+            probes: Arc::new(RwLock::new(HashMap::new())),
+            pairing: Arc::new(std::sync::Mutex::new(Pairing { enabled: false, code: String::new(), expires: std::time::Instant::now(), failures: 0, phone_token: None })),
+            cast: Arc::new(casting::CastState::new(false)),
+        };
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = jpeg.into_inner();
+        let pdf = b"%PDF-1.4\nexample document\n%%EOF";
+        let mut body = b"--test-boundary\r\nContent-Disposition: form-data; name=\"pdf_thumbnail\"; filename=\"sample.pdf\"\r\nContent-Type: image/jpeg\r\n\r\n".to_vec();
+        body.extend_from_slice(&jpeg);
+        body.extend_from_slice(b"\r\n--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"sample.pdf\"\r\nContent-Type: application/pdf\r\n\r\n");
+        body.extend_from_slice(pdf);
+        body.extend_from_slice(b"\r\n--test-boundary--\r\n");
+        let request = axum::http::Request::builder().header(header::CONTENT_TYPE, "multipart/form-data; boundary=test-boundary").body(Body::from(body)).unwrap();
+        let multipart = Multipart::from_request(request, &state).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer local".parse().unwrap());
+        let response = upload(State(state.clone()), headers, Query(UploadQuery { conflict: None, destination: None, hide_filenames: None }), multipart).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let entry = state.cache.read().await.values().next().unwrap().clone();
+        assert!(entry.item.has_thumbnail);
+        let encrypted = std::fs::read(&entry.path).unwrap();
+        let (metadata, plaintext) = container::decrypt(&root, &encrypted).unwrap();
+        assert_eq!(metadata.thumbnail_jpeg.as_deref(), Some(jpeg.as_slice()));
+        assert_eq!(plaintext, pdf);
+        assert!(container::decrypt(&[20u8; 32], &encrypted).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[tokio::test]
     async fn phone_pairing_is_one_time_and_cannot_unlock() {

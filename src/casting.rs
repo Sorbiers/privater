@@ -46,7 +46,7 @@ struct Session {
     host: IpAddr,
     transport: String,
     app_session: String,
-    interval: Duration,
+    interval: Option<Duration>,
     started: Instant,
     rate: f64,
     media_session_id: i64,
@@ -411,7 +411,10 @@ pub async fn start(
         host,
         transport: application.transport_id.clone(),
         app_session: application.session_id.clone(),
-        interval: Duration::from_secs(body.interval_seconds.unwrap_or(8).clamp(2, 3600)),
+        interval: match body.interval_seconds.unwrap_or(8) {
+            0 => None,
+            seconds => Some(Duration::from_secs(seconds.clamp(2, 3600))),
+        },
         started: Instant::now(),
         rate: 1.0,
         media_session_id: 0,
@@ -480,13 +483,24 @@ pub async fn start(
 }
 
 fn queue_target(index: usize, len: usize, direction: i32) -> Option<usize> {
-    if direction < 0 {
-        index.checked_sub(1)
-    } else if index + 1 < len {
-        Some(index + 1)
-    } else {
-        None
+    if len == 0 || index >= len || direction == 0 {
+        return None;
     }
+    let step = if direction.abs() == 2 {
+        len.div_ceil(10)
+    } else {
+        1
+    };
+    let target = if direction < 0 {
+        index.saturating_sub(step)
+    } else {
+        index.saturating_add(step).min(len - 1)
+    };
+    (target != index).then_some(target)
+}
+
+fn image_due(elapsed: Duration, interval: Option<Duration>) -> bool {
+    interval.is_some_and(|interval| elapsed >= interval)
 }
 
 async fn switch_item(
@@ -594,7 +608,7 @@ async fn queue_worker(weak: std::sync::Weak<CastState>, ticket: String) {
             )
         };
         let advance = if snapshot.1.starts_with("image/") {
-            snapshot.2.elapsed() >= snapshot.3
+            image_due(snapshot.2.elapsed(), snapshot.3)
         } else if snapshot.2.elapsed() < Duration::from_secs(2) {
             false
         } else if let Some(client) = snapshot.4 {
@@ -647,12 +661,20 @@ pub async fn control(
             session.media_session_id,
         )
     };
-    if body.action == "prev" || body.action == "next" {
+    if matches!(
+        body.action.as_str(),
+        "prev" | "next" | "page_up" | "page_down"
+    ) {
         return match switch_item(
             &state.cast,
             &ticket,
             Some(index),
-            if body.action == "prev" { -1 } else { 1 },
+            match body.action.as_str() {
+                "prev" => -1,
+                "page_up" => -2,
+                "page_down" => 2,
+                _ => 1,
+            },
         )
         .await
         {
@@ -718,6 +740,17 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Respon
             session.paused.load(Ordering::Relaxed),
             session.rate,
             session.media_session_id,
+            session
+                .order
+                .iter()
+                .filter(|id| session.files[*id].item.mime.starts_with("image/"))
+                .count(),
+            session
+                .order
+                .iter()
+                .take(session.index + 1)
+                .filter(|id| session.files[*id].item.mime.starts_with("image/"))
+                .count(),
         )
     };
     let media = if !snapshot.4.starts_with("image/") {
@@ -734,7 +767,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Respon
     } else {
         None
     };
-    Json(serde_json::json!({"active":true,"index":snapshot.1,"count":snapshot.2,"filename":snapshot.3,"mime":snapshot.4,"paused":snapshot.5,"rate":snapshot.6,"currentTime":media.as_ref().map(|m|m.current_time),"duration":media.and_then(|m|m.duration)})).into_response()
+    Json(serde_json::json!({"active":true,"index":snapshot.1,"count":snapshot.2,"filename":snapshot.3,"mime":snapshot.4,"paused":snapshot.5,"rate":snapshot.6,"imageCount":snapshot.8,"imageNumber":snapshot.9,"currentTime":media.as_ref().map(|m|m.current_time),"duration":media.and_then(|m|m.duration)})).into_response()
 }
 
 #[derive(Deserialize, Clone)]
@@ -962,6 +995,24 @@ mod tests {
         assert_eq!(queue_target(1, 3, -1), Some(0));
         assert_eq!(queue_target(1, 3, 1), Some(2));
         assert_eq!(queue_target(2, 3, 1), None);
+        assert_eq!(queue_target(0, 100, 2), Some(10));
+        assert_eq!(queue_target(95, 100, 2), Some(99));
+        assert_eq!(queue_target(4, 100, -2), Some(0));
+        assert_eq!(queue_target(0, 3, 2), Some(1));
+        assert_eq!(queue_target(0, 0, 2), None);
+    }
+
+    #[test]
+    fn manual_images_do_not_advance_on_a_timer() {
+        assert!(!image_due(Duration::from_secs(3600), None));
+        assert!(!image_due(
+            Duration::from_secs(4),
+            Some(Duration::from_secs(5))
+        ));
+        assert!(image_due(
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5))
+        ));
     }
 
     #[tokio::test]
@@ -1054,7 +1105,7 @@ mod tests {
             host: receiver.ip(),
             transport: String::new(),
             app_session: String::new(),
-            interval: Duration::from_secs(8),
+            interval: Some(Duration::from_secs(8)),
             started: Instant::now(),
             rate: 1.0,
             media_session_id: 1,

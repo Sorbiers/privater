@@ -5,12 +5,13 @@ import "./decrypt-failed.css";
 import "./progress.css";
 import "./action-menu.css";
 import { TextDocument, TextEditor } from "./TextEditor";
+import { PdfThumbnail, PdfViewer, pdfThumbnail } from "./PdfViewer";
 
 type Status = { locked: boolean; readOnly: boolean; vaultName: string; folderTitle: string | null; castEnabled: boolean; canUnlock: boolean };
 type Item = { id: string; filename: string; storageFilename: string; mime: string; size: number; importedMs: number; hasThumbnail: boolean; hasContactSheet: boolean; decryptionFailed: boolean; encrypted: boolean; video?: { width: number; height: number; duration_seconds: number } | null };
 type Page = { items: Item[]; page: number; pageSize: number; total: number };
 type ThumbnailSize = "S" | "M" | "L" | "XL" | "XXL";
-type PageSizeMode = "auto" | 5 | 10 | 20 | 40 | 50;
+type PageSizeMode = "auto" | 5 | 10 | 20 | 40 | 50 | 100 | 200;
 type FolderPage = { path: string; parent: string | null; title: string | null; folders: { name: string; path: string; title: string | null }[] };
 type ConflictPolicy = "rename" | "overwrite" | "skip";
 type ConflictDecision = ConflictPolicy | "cancel";
@@ -21,22 +22,31 @@ type FilenamePrompt = { resolve: (decision: FilenameDecision) => void };
 
 const launch = new URLSearchParams(location.search);
 const incomingToken = launch.get("token");
+const isLocalBrowser = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
+const localTokenKey = "privater-local-token";
 if (incomingToken) {
   sessionStorage.setItem("privater-token", incomingToken);
+  if (isLocalBrowser) localStorage.setItem(localTokenKey, incomingToken);
   history.replaceState(null, "", location.pathname);
 }
-const token = sessionStorage.getItem("privater-token") ?? "";
+const token = incomingToken ?? (isLocalBrowser ? localStorage.getItem(localTokenKey) : null) ?? sessionStorage.getItem("privater-token") ?? "";
 
 async function api(path: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${token}`);
   const response = await fetch(path, { ...init, headers, cache: "no-store" });
-  if (response.status === 401 && path === "/api/status") { sessionStorage.removeItem("privater-token"); location.reload(); }
+  if (response.status === 401 && path === "/api/status") {
+    sessionStorage.removeItem("privater-token");
+    if (isLocalBrowser && localStorage.getItem(localTokenKey) === token) localStorage.removeItem(localTokenKey);
+    location.reload();
+  }
   if (!response.ok) throw new Error((await response.text()) || `Request failed (${response.status})`);
   return response;
 }
 
 const formatSize = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+const is3mf = (item: { filename: string }) => /\.3mf$/i.test(item.filename);
+const isPdf = (item: { mime: string; filename: string }) => item.mime === "application/pdf" || /\.pdf$/i.test(item.filename);
 const isTyping = (target: EventTarget | null) => target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement;
 
 function App() {
@@ -60,6 +70,7 @@ function App() {
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [audioItem, setAudioItem] = useState<Item | null>(null);
   const [videoItem, setVideoItem] = useState<Item | null>(null);
+  const [pdfItem, setPdfItem] = useState<Item | null>(null);
   const [castItems, setCastItems] = useState<Item[] | null>(null);
   const [castActive, setCastActive] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -136,6 +147,10 @@ function App() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (pdfItem) {
+        if (event.key === "Escape") setPdfItem(null);
+        return;
+      }
       if (videoItem) {
         if (event.key === "Escape") closeVideo();
         return;
@@ -172,7 +187,7 @@ function App() {
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [audioItem, videoItem, cursor, visuals.length, lightbox, pageData.items, toggle, extractedPrompt]);
+  }, [audioItem, videoItem, pdfItem, cursor, visuals.length, lightbox, pageData.items, toggle, extractedPrompt]);
 
   const unlock = async () => {
     setBusy(true); setError("");
@@ -242,6 +257,10 @@ function App() {
             body.append("video_thumbnail", preview.thumbnail, file.name);
             body.append("video_contact_sheet", preview.contactSheet, file.name);
           }
+        }
+        if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
+          const preview = await pdfThumbnail(new Uint8Array(await file.arrayBuffer())).catch(() => null);
+          if (preview) body.append("pdf_thumbnail", preview, file.name);
         }
         body.append("files", file);
         await uploadWithProgress(body, policy, file.name, destination, hideFilenames, (fileProgress) => {
@@ -402,23 +421,23 @@ function App() {
     }
   };
 
-  const fileMenu = (item: Item, preview = false) => <details key={item.id} className={`file-menu${preview ? " lightbox-menu" : ""}`} onToggle={(event) => { const menu = event.currentTarget; if (preview || !menu.open) return; const panel = menu.querySelector<HTMLDivElement>(":scope > div"); if (!panel) return; panel.style.maxHeight = ""; menu.classList.remove("open-above"); const rect = menu.getBoundingClientRect(); const below = Math.max(0, window.innerHeight - rect.bottom - 14); const above = Math.max(0, rect.top - 14); const openAbove = panel.scrollHeight > below && above > below; menu.classList.toggle("open-above", openAbove); panel.style.maxHeight = `${openAbove ? above : below}px`; }} onClick={(event) => event.stopPropagation()}><summary title={`Actions for ${item.filename}`} aria-label={`Actions for ${item.filename}`}>⋮</summary><div onClick={(event) => { if ((event.target as HTMLElement).closest("button")) event.currentTarget.parentElement?.removeAttribute("open"); }}>{item.mime.startsWith("audio/") && <button disabled={item.decryptionFailed} onClick={() => setAudioItem(item)}>Play</button>}{item.mime.startsWith("video/") && <button disabled={item.decryptionFailed} onClick={() => void openVideo(item)}>Play video</button>}{status?.castEnabled && /^(image|video|audio)\//.test(item.mime) && <button disabled={item.decryptionFailed} onClick={() => setCastItems([item])}>Cast...</button>}{isEditableText(item.filename) && <button disabled={item.decryptionFailed} onClick={() => openText(item)}>{status?.readOnly ? "View" : "Edit"}</button>}<button disabled={item.decryptionFailed} onClick={() => openBlob(`/api/files/${item.id}/download`, item.filename)}>Download</button>{/\.(png|mp4)$/i.test(item.filename) && <><button disabled={item.decryptionFailed} onClick={() => extractComfy(item, "workflow")}>Extract workflow</button><button disabled={item.decryptionFailed} onClick={() => extractComfy(item, "prompt")}>Extract prompt</button></>}<button disabled={status?.readOnly || item.decryptionFailed || busy} onClick={() => { if (preview) setLightbox(null); void transformFile(item); }}>{item.encrypted ? "Decrypt" : "Encrypt"}</button><button disabled={status?.readOnly} onClick={() => { if (preview) setLightbox(null); openMoveFolders([item.id]); }}>Move to…</button></div></details>;
+  const fileMenu = (item: Item, preview = false) => <details key={item.id} className={`file-menu${preview ? " lightbox-menu" : ""}`} onToggle={(event) => { const menu = event.currentTarget; if (preview || !menu.open) return; const panel = menu.querySelector<HTMLDivElement>(":scope > div"); if (!panel) return; panel.style.maxHeight = ""; menu.classList.remove("open-above"); const rect = menu.getBoundingClientRect(); const below = Math.max(0, window.innerHeight - rect.bottom - 14); const above = Math.max(0, rect.top - 14); const openAbove = panel.scrollHeight > below && above > below; menu.classList.toggle("open-above", openAbove); panel.style.maxHeight = `${openAbove ? above : below}px`; }} onClick={(event) => event.stopPropagation()}><summary title={`Actions for ${item.filename}`} aria-label={`Actions for ${item.filename}`}>⋮</summary><div onClick={(event) => { if ((event.target as HTMLElement).closest("button")) event.currentTarget.parentElement?.removeAttribute("open"); }}>{isPdf(item) && <button disabled={item.decryptionFailed} onClick={() => setPdfItem(item)}>Preview PDF</button>}{item.mime.startsWith("audio/") && <button disabled={item.decryptionFailed} onClick={() => setAudioItem(item)}>Play</button>}{item.mime.startsWith("video/") && <button disabled={item.decryptionFailed} onClick={() => void openVideo(item)}>Play video</button>}{status?.castEnabled && /^(image|video|audio)\//.test(item.mime) && <button disabled={item.decryptionFailed} onClick={() => setCastItems([item])}>Cast...</button>}{isEditableText(item.filename) && <button disabled={item.decryptionFailed} onClick={() => openText(item)}>{status?.readOnly ? "View" : "Edit"}</button>}<button disabled={item.decryptionFailed} onClick={() => openBlob(`/api/files/${item.id}/download`, item.filename)}>Download</button>{/\.(png|mp4)$/i.test(item.filename) && <><button disabled={item.decryptionFailed} onClick={() => extractComfy(item, "workflow")}>Extract workflow</button><button disabled={item.decryptionFailed} onClick={() => extractComfy(item, "prompt")}>Extract prompt</button></>}<button disabled={status?.readOnly || item.decryptionFailed || busy} onClick={() => { if (preview) setLightbox(null); void transformFile(item); }}>{item.encrypted ? "Decrypt" : "Encrypt"}</button><button disabled={status?.readOnly} onClick={() => { if (preview) setLightbox(null); openMoveFolders([item.id]); }}>Move to…</button></div></details>;
 
-  if (!token) return <PairPhone />;
+  if (!token) return isLocalBrowser ? <LocalSession /> : <PairPhone />;
   if (!status) return <main><section className="unlock-card"><h1>Connecting…</h1>{error && <p className="error" role="alert">{error}</p>}</section></main>;
   if (status?.locked && !status.canUnlock) return <main><section className="unlock-card"><div className="mark">P</div><h1>Vault locked</h1><p>Unlock the vault on your laptop, then refresh this page.</p><button onClick={() => void loadStatus()}>Refresh</button>{error && <p className="error">{error}</p>}</section></main>;
   if (!status || status.locked) return <main><section className="unlock-card" aria-labelledby="title"><div className="mark">P</div><p className="eyebrow">LOCAL ENCRYPTED GALLERY</p><h1 id="title">Unlock {status?.vaultName ?? "your vault"}</h1><p className="description">Your passphrase is never stored and cannot be recovered.</p><form onSubmit={(event) => { event.preventDefault(); unlock(); }}><label htmlFor="passphrase">Passphrase</label><div className="password-field"><input id="passphrase" type={showPassphrase ? "text" : "password"} autoFocus value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /><button type="button" className="eye" title={showPassphrase ? "Hide passphrase" : "Show passphrase"} aria-label={showPassphrase ? "Hide passphrase" : "Show passphrase"} onClick={() => setShowPassphrase(!showPassphrase)}>{showPassphrase ? "◉" : "◎"}</button></div><button disabled={busy || !passphrase}>{busy ? "Unlocking..." : "Unlock vault"}</button></form>{error && <p className="error">{error}</p>}</section></main>;
 
   return <div className={`app thumbs-${thumbnailSize.toLowerCase()}`} aria-busy={filesLoading} onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}>
     <header><div className="brand"><span className="mini-mark">P</span><div><strong>Privater</strong><small><span>{status.vaultName}</span><span aria-hidden="true"> · </span><button className="folder-title" disabled={status.readOnly} title={status.readOnly ? "Folder title" : "Double-click to edit folder title"} onDoubleClick={() => !status.readOnly && setFolderTitleDraft(status.folderTitle ?? "")}>{status.folderTitle ?? "Add title"}</button><span aria-hidden="true"> · </span><span>{pageData.total} files</span></small></div></div><div className="actions"><label className="button primary">Upload<input hidden multiple type="file" onChange={(event: ChangeEvent<HTMLInputElement>) => event.target.files && upload(event.target.files)} /></label><button onClick={openWorkingFolders}>Folder</button><button disabled={filesLoading} onClick={refreshFiles}>{filesLoading ? <><span className="button-spinner" aria-hidden="true" /> Refreshing...</> : "Refresh"}</button><button disabled={!selected.size} onClick={() => downloadMany(false)}>Download selected</button><button onClick={() => downloadMany(true)}>Download all</button>{status.castEnabled && <><button disabled={!selected.size || pageData.items.some((item) => selected.has(item.id) && (!/^(image|video|audio)\//.test(item.mime) || item.decryptionFailed))} onClick={() => setCastItems(pageData.items.filter((item) => selected.has(item.id)))}>Cast queue</button><button onClick={() => { setCastActive(true); setCastItems([]); }}>Cast controls</button></>}<button disabled={!selected.size || status.readOnly || busy} onClick={() => openMoveFolders([...selected])}>Move selected</button><button className="danger" disabled={!selected.size || status.readOnly || busy} onClick={remove}>{busy && uploadStage.startsWith("Deleting") ? "Deleting..." : "Delete"}</button><button onClick={async () => { await api("/api/lock", { method: "POST" }); await loadStatus(); }}>Lock</button></div></header>
-    <section className="toolbar"><label><input type="checkbox" checked={pageData.items.length > 0 && selected.size === pageData.items.length} onChange={(event) => setSelected(event.target.checked ? new Set(pageData.items.map((item) => item.id)) : new Set())} /> Select page</label><span>{selected.size} selected</span><input className="filter" type="search" value={filterText} onChange={(event) => setFilterText(event.target.value)} placeholder="Filter by filename..." aria-label="Filter by filename" /><label className="compact-label">Page size<select value={pageSizeMode} onChange={(event) => { const value = event.target.value === "auto" ? "auto" : Number(event.target.value) as PageSizeMode; sessionStorage.setItem("privater-page-size", String(value)); setPageSizeMode(value); setPage(1); }}><option value="auto">Auto ({autoPageSize})</option>{[5,10,20,40,50].map((size) => <option key={size} value={size}>{size}</option>)}</select></label><label className="compact-label">Thumbnail<select value={thumbnailSize} onChange={(event) => { const value = event.target.value as ThumbnailSize; sessionStorage.setItem("privater-thumbnail-size", value); setThumbnailSize(value); setPage(1); }}><option>S</option><option>M</option><option>L</option><option>XL</option><option>XXL</option></select></label><select aria-label="Sort files" value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}><option value="name">Filename</option><option value="newest">Newest</option><option value="size">Largest</option><option value="type">Type</option></select></section>
+    <section className="toolbar"><label><input type="checkbox" checked={pageData.items.length > 0 && selected.size === pageData.items.length} onChange={(event) => setSelected(event.target.checked ? new Set(pageData.items.map((item) => item.id)) : new Set())} /> Select page</label><span>{selected.size} selected</span><input className="filter" type="search" value={filterText} onChange={(event) => setFilterText(event.target.value)} placeholder="Filter by filename..." aria-label="Filter by filename" /><label className="compact-label">Page size<select value={pageSizeMode} onChange={(event) => { const value = event.target.value === "auto" ? "auto" : Number(event.target.value) as PageSizeMode; sessionStorage.setItem("privater-page-size", String(value)); setPageSizeMode(value); setPage(1); }}><option value="auto">Auto ({autoPageSize})</option>{[5,10,20,40,50,100,200].map((size) => <option key={size} value={size}>{size}</option>)}</select></label><label className="compact-label">Thumbnail<select value={thumbnailSize} onChange={(event) => { const value = event.target.value as ThumbnailSize; sessionStorage.setItem("privater-thumbnail-size", value); setThumbnailSize(value); setPage(1); }}><option>S</option><option>M</option><option>L</option><option>XL</option><option>XXL</option></select></label><select aria-label="Sort files" value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}><option value="name">Filename</option><option value="newest">Newest</option><option value="size">Largest</option><option value="type">Type</option></select></section>
     {error && <p className="banner error">{error}</p>}
     {!filesLoading && <section className="grid" ref={gridRef}>{pageData.items.map((item, index) => {
       const visualIndex = visuals.findIndex((visual) => visual.id === item.id);
       return <article key={item.id} data-index={index} className={`${selected.has(item.id) ? "selected" : ""} ${cursor === index ? "cursor" : ""}`} onClick={() => setCursor(index)}>
         {item.encrypted && <span className="encrypted-badge" title="Encrypted file" aria-label="Encrypted file">&#128274;</span>}
         {!item.decryptionFailed && <FileTypeBadge item={item} />}
-        {item.decryptionFailed ? <div className="preview non-image decrypt-failed" title="Decryption failed: wrong passphrase or salt, unsupported format, or damaged file"><span className="failed-file-icon" aria-label="Decryption failed">!</span></div> : item.mime.startsWith("video/") && !item.hasContactSheet ? <button className="preview non-image" onClick={() => void openVideo(item)}><span className="file-icon">PLAY VIDEO</span></button> : item.mime.startsWith("image/") || item.hasContactSheet ? <button className="preview" title={`Open ${item.filename}`} onClick={() => setLightbox(visualIndex)}>{item.hasThumbnail ? <AuthImage src={`/api/files/${item.id}/thumbnail`} alt="" /> : <span className="file-icon">{item.mime.startsWith("video/") ? "VIDEO" : "IMAGE"}</span>}</button> : item.mime.startsWith("audio/") ? <button className="preview non-image audio-preview" title={`Play ${item.filename}`} onClick={() => setAudioItem(item)}><span className="audio-icon" aria-hidden="true">♪</span><span>Play audio</span></button> : isEditableText(item.filename) ? <button className="preview non-image" title={`Open ${item.filename}`} onClick={() => openText(item)}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase()}</span></button> : <div className="preview non-image" aria-label={`${item.filename}, use the download button to download`}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase() || "FILE"}</span></div>}
+        {item.decryptionFailed ? <div className="preview non-image decrypt-failed" title="Decryption failed: wrong passphrase or salt, unsupported format, or damaged file"><span className="failed-file-icon" aria-label="Decryption failed">!</span></div> : is3mf(item) ? <div className="preview non-image"><ModelThumbnail item={item} /></div> : isPdf(item) ? <button className="preview non-image" title={`Preview ${item.filename}`} onClick={() => setPdfItem(item)}><PdfThumbnail item={item} token={token} /></button> : item.mime.startsWith("video/") && !item.hasContactSheet ? <button className="preview non-image" onClick={() => void openVideo(item)}><span className="file-icon">PLAY VIDEO</span></button> : item.mime.startsWith("image/") || item.hasContactSheet ? <button className="preview" title={`Open ${item.filename}`} onClick={() => setLightbox(visualIndex)}>{item.hasThumbnail ? <AuthImage src={`/api/files/${item.id}/thumbnail`} alt="" /> : <span className="file-icon">{item.mime.startsWith("video/") ? "VIDEO" : "IMAGE"}</span>}</button> : item.mime.startsWith("audio/") ? <button className="preview non-image audio-preview" title={`Play ${item.filename}`} onClick={() => setAudioItem(item)}><span className="audio-icon" aria-hidden="true">♪</span><span>Play audio</span></button> : isEditableText(item.filename) ? <button className="preview non-image" title={`Open ${item.filename}`} onClick={() => openText(item)}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase()}</span></button> : <div className="preview non-image" aria-label={`${item.filename}, use the download button to download`}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase() || "FILE"}</span></div>}
         <div className="meta"><input aria-label={`Select ${item.filename}`} type="checkbox" checked={selected.has(item.id)} onChange={() => toggle(item.id)} /><div><strong title={item.filename === item.storageFilename ? item.filename : `${item.filename} (${item.storageFilename})`}>{item.filename}</strong><small>{item.decryptionFailed ? "Decryption failed" : <>{formatSize(item.size)}{item.mime.startsWith("video/") && <VideoDuration item={item} />}{item.video && ` · ${item.video.width}×${item.video.height}`}</>}</small></div>{fileMenu(item)}</div>
       </article>;
     })}</section>}
@@ -428,6 +447,7 @@ function App() {
     {dragging && <div className="drop" onDragOver={(event) => event.preventDefault()} onDragLeave={() => setDragging(false)} onDrop={(event: DragEvent) => { event.preventDefault(); void handleDrop(event.dataTransfer); }}><div><strong>Drop files or folders to encrypt</strong><span>Folder structure is preserved · plaintext is never stored in the vault</span></div></div>}
     {lightbox !== null && visuals[lightbox] && <div className="lightbox" role="dialog" aria-modal="true" aria-label={visuals[lightbox].filename}>{fileMenu(visuals[lightbox], true)}{error && <p className="banner error lightbox-error" role="alert">{error}</p>}<button className="close" onClick={() => setLightbox(null)}>×</button><button className="nav prev" onClick={() => setLightbox((lightbox - 1 + visuals.length) % visuals.length)}>‹</button><LightboxImage key={visuals[lightbox].id} item={visuals[lightbox]} /><button className="nav next" onClick={() => setLightbox((lightbox + 1) % visuals.length)}>›</button><p>{visuals[lightbox].filename} ({visuals[lightbox].storageFilename})</p></div>}
     {audioItem && <AudioPlayer key={audioItem.id} item={audioItem} onClose={() => setAudioItem(null)} onCast={status.castEnabled ? () => setCastItems([audioItem]) : undefined} />}
+    {pdfItem && <PdfViewer key={pdfItem.id} item={pdfItem} token={token} onClose={() => setPdfItem(null)} />}
     {videoItem && <VideoPlayer key={videoItem.id} item={videoItem} onClose={closeVideo} onCast={status.castEnabled ? () => setCastItems([videoItem]) : undefined} />}
     {castItems !== null && <CastDialog items={castItems} initialActive={castActive} onStarted={() => { document.querySelector<HTMLVideoElement>(".video-player-dialog video")?.pause(); document.querySelector<HTMLAudioElement>(".audio-player-dialog audio")?.pause(); }} onClose={() => { setCastItems(null); setCastActive(false); }} />}
     {extractedPrompt !== null && <div className="modal-backdrop"><section className="folder-title-dialog prompt-dialog" role="dialog" aria-modal="true" aria-labelledby="extracted-prompt-title"><h2 id="extracted-prompt-title">Positive prompt</h2><textarea aria-label="Positive prompt" readOnly value={extractedPrompt.text} rows={8} /><dl className="prompt-settings">{extractedPrompt.settings.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><div className="dialog-actions"><button onClick={() => setExtractedPrompt(null)}>Close</button><button className="primary" onClick={() => { void navigator.clipboard.writeText(extractedPrompt.text).then(() => setPromptCopied(true)).catch(() => setError("Could not copy to the clipboard; select and copy the text manually.")); }}>{promptCopied ? "Copied" : "Copy"}</button></div></section></div>}
@@ -675,6 +695,38 @@ function VideoDuration({ item }: { item: Item }) {
   return <span ref={ref} className="video-duration" aria-label={duration === null ? undefined : `Video duration ${formatted}`}>{duration === null ? "\u200b" : ` · ${formatted}`}</span>;
 }
 
+const modelThumbnailQueue: Array<() => void> = [];
+let modelThumbnailActive = 0;
+
+function ModelThumbnail({ item }: { item: Item }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    let object = "";
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      const run = () => {
+        modelThumbnailActive++;
+        void (async () => {
+          try {
+            if (controller.signal.aborted) return;
+            const response = await api(`/api/files/${item.id}/thumbnail`, { signal: controller.signal });
+            const blob = await response.blob();
+            if (!controller.signal.aborted) { object = URL.createObjectURL(blob); setUrl(object); }
+          } catch { /* Some 3MF files do not contain a thumbnail. */ }
+          finally { modelThumbnailActive--; modelThumbnailQueue.shift()?.(); }
+        })();
+      };
+      if (modelThumbnailActive < 2) run(); else modelThumbnailQueue.push(run);
+    }, { rootMargin: "100px" });
+    if (ref.current) observer.observe(ref.current);
+    return () => { controller.abort(); observer.disconnect(); if (object) URL.revokeObjectURL(object); };
+  }, [item.id]);
+  return <span className="model-thumbnail" ref={ref}>{url ? <img src={url} alt="" /> : <span className="file-icon">3MF</span>}</span>;
+}
+
 function AuthImage({ src, alt }: { src: string; alt: string }) {
   const [url, setUrl] = useState("");
   useEffect(() => {
@@ -683,6 +735,10 @@ function AuthImage({ src, alt }: { src: string; alt: string }) {
     return () => { live = false; if (object) URL.revokeObjectURL(object); };
   }, [src]);
   return url ? <img src={url} alt={alt} /> : <span className="skeleton" />;
+}
+
+function LocalSession() {
+  return <main><section className="unlock-card"><div className="mark">P</div><h1>Open Privater</h1><p>This browser tab does not have a local session. Open the full Privater address printed in the terminal, or restart Privater to open a new local session.</p></section></main>;
 }
 
 function PairPhone() {
@@ -703,7 +759,7 @@ function PairPhone() {
 }
 
 type CastDevice = { id: string; name: string; model: string | null };
-type CastStatus = { active: boolean; index: number; count: number; filename: string; mime: string; paused: boolean; rate: number; currentTime: number | null; duration: number | null };
+type CastStatus = { active: boolean; index: number; count: number; filename: string; mime: string; paused: boolean; rate: number; imageCount: number; imageNumber: number; currentTime: number | null; duration: number | null };
 type CastSubtitle = { id: number; label: string; language: string; vtt: string };
 
 function CastDialog({ items, initialActive, onStarted, onClose }: { items: Item[]; initialActive: boolean; onStarted: () => void; onClose: () => void }) {
@@ -797,7 +853,7 @@ function CastDialog({ items, initialActive, onStarted, onClose }: { items: Item[
     catch (reason) { setError(reason instanceof Error ? reason.message : "Cast command failed"); }
     finally { setBusy(false); }
   };
-  return <div className="modal-backdrop cast-backdrop"><section className="folder-title-dialog cast-dialog" role="dialog" aria-modal="true" aria-labelledby="cast-title"><h2 id="cast-title">Cast to TV</h2>{!active && items.length > 0 && <><p>{items.length === 1 ? items[0].filename : `${items.length} files`}</p><label>Chromecast <select value={device} onChange={(event) => setDevice(event.target.value)}><option value="">{searching ? "Searching…" : "Select a device"}</option>{devices.map((value) => <option key={value.id} value={value.id}>{value.name}{value.model ? ` (${value.model})` : ""}</option>)}</select></label><button disabled={searching} onClick={() => void discover()}>Search again</button><label>Or enter Chromecast IP <input inputMode="decimal" placeholder="192.168.1.20" value={manualIp} onChange={(event) => setManualIp(event.target.value)} /></label>{items.length > 1 && items.some((item) => item.mime.startsWith("image/")) && <label>Slide duration <select value={interval} onChange={(event) => setIntervalSeconds(Number(event.target.value))}>{[5,8,10,15,30,60].map((value) => <option key={value} value={value}>{value} seconds</option>)}</select></label>}{items.some((item) => item.mime.startsWith("video/")) && <label>Subtitles <select value={subtitleChoice} onChange={(event) => setSubtitleChoice(event.target.value)} disabled={loadingSubtitles}><option value="auto">{loadingSubtitles ? "Checking subtitles…" : "Automatic"}</option><option value="off">Off</option>{sidecar && <option value="sidecar">Matching .vtt</option>}{subtitleTracks.map((track) => <option key={track.id} value={`embedded:${track.id}`}>{track.label}</option>)}</select></label>}{subtitleNotice && <p role="status">{subtitleNotice}</p>}<p>Media is sent over your trusted local network using HTTP.</p></>}{active && <><p>{castStatus?.filename ?? "Casting is active."}{castStatus && castStatus.count > 1 ? ` (${castStatus.index + 1} / ${castStatus.count})` : ""}</p><div className="dialog-actions"><button disabled={busy || !castStatus || castStatus.index === 0} onClick={() => void control("prev")}>Previous</button><button disabled={busy} onClick={() => void control("pause")}>Pause</button><button disabled={busy} onClick={() => void control("play")}>Play</button><button disabled={busy || !castStatus || castStatus.index + 1 >= castStatus.count} onClick={() => void control("next")}>Next</button><button disabled={busy} onClick={() => void control("stop")}>Stop casting</button></div>{castStatus && /^(video|audio)\//.test(castStatus.mime) && <><div className="dialog-actions"><button disabled={busy || castStatus.currentTime === null} onClick={() => void control("seek", Math.max(0, (castStatus.currentTime ?? 0) - 10))}>−10 s</button><button disabled={busy || castStatus.currentTime === null} onClick={() => void control("seek", Math.min(castStatus.duration ?? Infinity, (castStatus.currentTime ?? 0) + 10))}>+10 s</button><label>Speed <select disabled={busy} value={castStatus.rate} onChange={(event) => void control("speed", Number(event.target.value))}>{[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => <option key={rate} value={rate}>{rate}×</option>)}</select></label></div>{castStatus.duration !== null && castStatus.duration > 0 && <label>Position {Math.floor(seekValue ?? castStatus.currentTime ?? 0)} / {Math.floor(castStatus.duration)} s <input aria-label="Cast playback position" type="range" min="0" max={castStatus.duration} step="1" value={seekValue ?? castStatus.currentTime ?? 0} onChange={(event) => setSeekValue(Number(event.target.value))} onPointerUp={(event) => { const position = Number(event.currentTarget.value); setSeekValue(null); void control("seek", position); }} onKeyUp={(event) => { const position = Number(event.currentTarget.value); setSeekValue(null); void control("seek", position); }} /></label>}</>}</>}{!active && !items.length && <p>Nothing is currently casting. Choose a file or select files for a queue.</p>}{error && <p className="error" role="alert">{error}</p>}<div className="dialog-actions"><button onClick={onClose}>Close</button>{!active && items.length > 0 && <button className="primary" disabled={busy || searching || loadingSubtitles || (!device && !manualIp.trim())} onClick={() => void start()}>{busy ? "Connecting…" : "Start casting"}</button>}</div></section></div>;
+  return <div className="modal-backdrop cast-backdrop"><section className="folder-title-dialog cast-dialog" role="dialog" aria-modal="true" aria-labelledby="cast-title"><h2 id="cast-title">Cast to TV</h2>{!active && items.length > 0 && <><p>{items.length === 1 ? items[0].filename : `${items.length} files`}</p><label>Chromecast <select value={device} onChange={(event) => setDevice(event.target.value)}><option value="">{searching ? "Searching…" : "Select a device"}</option>{devices.map((value) => <option key={value.id} value={value.id}>{value.name}{value.model ? ` (${value.model})` : ""}</option>)}</select></label><button disabled={searching} onClick={() => void discover()}>Search again</button><label>Or enter Chromecast IP <input inputMode="decimal" placeholder="192.168.1.20" value={manualIp} onChange={(event) => setManualIp(event.target.value)} /></label>{items.length > 1 && items.some((item) => item.mime.startsWith("image/")) && <label>Slide duration <select value={interval} onChange={(event) => setIntervalSeconds(Number(event.target.value))}><option value={0}>Manual</option>{[5,8,10,15,30,60].map((value) => <option key={value} value={value}>{value} seconds</option>)}</select></label>}{items.some((item) => item.mime.startsWith("video/")) && <label>Subtitles <select value={subtitleChoice} onChange={(event) => setSubtitleChoice(event.target.value)} disabled={loadingSubtitles}><option value="auto">{loadingSubtitles ? "Checking subtitles…" : "Automatic"}</option><option value="off">Off</option>{sidecar && <option value="sidecar">Matching .vtt</option>}{subtitleTracks.map((track) => <option key={track.id} value={`embedded:${track.id}`}>{track.label}</option>)}</select></label>}{subtitleNotice && <p role="status">{subtitleNotice}</p>}<p>Media is sent over your trusted local network using HTTP.</p></>}{active && <><p>{castStatus?.filename ?? "Casting is active."}{castStatus && castStatus.count > 1 ? ` (Item ${castStatus.index + 1} of ${castStatus.count})` : ""}</p>{castStatus?.mime.startsWith("image/") && <p>Image {castStatus.imageNumber} of {castStatus.imageCount}</p>}<div className="dialog-actions"><button disabled={busy || !castStatus || castStatus.index === 0} onClick={() => void control("page_up")}>PgUp</button><button disabled={busy || !castStatus || castStatus.index === 0} onClick={() => void control("prev")}>Previous</button><button disabled={busy} onClick={() => void control("pause")}>Pause</button><button disabled={busy} onClick={() => void control("play")}>Play</button><button disabled={busy || !castStatus || castStatus.index + 1 >= castStatus.count} onClick={() => void control("next")}>Next</button><button disabled={busy || !castStatus || castStatus.index + 1 >= castStatus.count} onClick={() => void control("page_down")}>PgDown</button><button disabled={busy} onClick={() => void control("stop")}>Stop casting</button></div>{castStatus && /^(video|audio)\//.test(castStatus.mime) && <><div className="dialog-actions"><button disabled={busy || castStatus.currentTime === null} onClick={() => void control("seek", Math.max(0, (castStatus.currentTime ?? 0) - 10))}>−10 s</button><button disabled={busy || castStatus.currentTime === null} onClick={() => void control("seek", Math.min(castStatus.duration ?? Infinity, (castStatus.currentTime ?? 0) + 10))}>+10 s</button><label>Speed <select disabled={busy} value={castStatus.rate} onChange={(event) => void control("speed", Number(event.target.value))}>{[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => <option key={rate} value={rate}>{rate}×</option>)}</select></label></div>{castStatus.duration !== null && castStatus.duration > 0 && <label>Position {Math.floor(seekValue ?? castStatus.currentTime ?? 0)} / {Math.floor(castStatus.duration)} s <input aria-label="Cast playback position" type="range" min="0" max={castStatus.duration} step="1" value={seekValue ?? castStatus.currentTime ?? 0} onChange={(event) => setSeekValue(Number(event.target.value))} onPointerUp={(event) => { const position = Number(event.currentTarget.value); setSeekValue(null); void control("seek", position); }} onKeyUp={(event) => { const position = Number(event.currentTarget.value); setSeekValue(null); void control("seek", position); }} /></label>}</>}</>}{!active && !items.length && <p>Nothing is currently casting. Choose a file or select files for a queue.</p>}{error && <p className="error" role="alert">{error}</p>}<div className="dialog-actions"><button onClick={onClose}>Close</button>{!active && items.length > 0 && <button className="primary" disabled={busy || searching || loadingSubtitles || (!device && !manualIp.trim())} onClick={() => void start()}>{busy ? "Connecting…" : "Start casting"}</button>}</div></section></div>;
 }
 
 function VideoPlayer({ item, onClose, onCast }: { item: Item; onClose: () => void; onCast?: () => void }) {
