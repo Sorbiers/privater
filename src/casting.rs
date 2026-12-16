@@ -26,10 +26,23 @@ const CHUNK: u64 = 4 * 1024 * 1024;
 
 pub struct CastState {
     enabled: bool,
+    /// Port of the main server.
     pub port: AtomicU16,
+    /// Address the main server is bound to; set once at startup.
+    main_ip: std::sync::OnceLock<IpAddr>,
+    /// Port the Chromecast fetches media from in the current session.
+    media_port: AtomicU16,
+    /// Cast-only listener on the LAN, opened when the main server is loopback-only.
+    media_listener: Mutex<Option<MediaListener>>,
     devices: RwLock<HashMap<String, oxicast::DeviceInfo>>,
     session: Mutex<Option<Session>>,
     transition: Mutex<()>,
+}
+
+struct MediaListener {
+    host: IpAddr,
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
 }
 
 struct Session {
@@ -57,6 +70,9 @@ impl CastState {
         Self {
             enabled,
             port: AtomicU16::new(0),
+            main_ip: std::sync::OnceLock::new(),
+            media_port: AtomicU16::new(0),
+            media_listener: Mutex::new(None),
             devices: RwLock::new(HashMap::new()),
             session: Mutex::new(None),
             transition: Mutex::new(()),
@@ -64,6 +80,12 @@ impl CastState {
     }
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+    /// Records where the main server listens, so casting knows whether a
+    /// Chromecast can reach it directly.
+    pub fn set_main_address(&self, address: SocketAddr) {
+        self.port.store(address.port(), Ordering::Relaxed);
+        let _ = self.main_ip.set(address.ip());
     }
     pub async fn stop(&self) {
         let session = self.session.lock().await.take();
@@ -75,7 +97,54 @@ impl CastState {
                 let _ = tokio::time::timeout(Duration::from_secs(3), client.disconnect()).await;
             }
         }
+        if let Some(listener) = self.media_listener.lock().await.take() {
+            listener.task.abort();
+            tracing::info!(host = %listener.host, port = listener.port, "cast media listener closed");
+        }
     }
+}
+
+/// Whether a Chromecast can fetch media from a server bound to `main_ip`
+/// when the laptop's LAN address is `host`.
+fn main_server_reachable(main_ip: Option<IpAddr>, host: IpAddr) -> bool {
+    main_ip.is_some_and(|ip| ip.is_unspecified() || ip == host)
+}
+
+/// Returns the port the Chromecast should fetch media from. When the main
+/// server only listens on loopback, opens a separate listener on the LAN
+/// address that serves nothing but ticketed cast media and subtitles.
+async fn media_port(state: &AppState, host: IpAddr) -> std::io::Result<u16> {
+    if main_server_reachable(state.cast.main_ip.get().copied(), host) {
+        return Ok(state.cast.port.load(Ordering::Relaxed));
+    }
+    let mut slot = state.cast.media_listener.lock().await;
+    if let Some(listener) = slot.as_ref() {
+        if listener.host == host && !listener.task.is_finished() {
+            return Ok(listener.port);
+        }
+    }
+    if let Some(old) = slot.take() {
+        old.task.abort();
+    }
+    let listener = tokio::net::TcpListener::bind((host, 0)).await?;
+    let port = listener.local_addr()?.port();
+    let app = axum::Router::new()
+        .route("/cast/media", axum::routing::get(media).options(preflight))
+        .route("/cast/subtitles", axum::routing::get(subtitles).options(preflight))
+        .with_state(state.clone());
+    let task = tokio::spawn(async move {
+        if let Err(error) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
+            tracing::warn!(%error, "cast media listener failed");
+        }
+    });
+    tracing::info!(%host, port, "cast media listener opened");
+    *slot = Some(MediaListener { host, port, task });
+    Ok(port)
 }
 
 #[derive(Serialize)]
@@ -92,7 +161,7 @@ pub async fn devices(State(state): State<AppState>, headers: HeaderMap) -> Respo
     if !state.cast.enabled {
         return (
             StatusCode::FORBIDDEN,
-            "Start Privater with --phone to enable casting",
+            "Casting is disabled",
         )
             .into_response();
     }
@@ -344,6 +413,17 @@ pub async fn start(
         return StatusCode::LOCKED.into_response();
     }
     state.cast.stop().await;
+    let port = match media_port(&state, host).await {
+        Ok(port) => port,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not open a local network port for the Chromecast",
+            )
+                .into_response()
+        }
+    };
+    state.cast.media_port.store(port, Ordering::Relaxed);
     let client = match tokio::time::timeout(
         Duration::from_secs(8),
         CastClient::connect(&address.ip().to_string(), address.port()),
@@ -379,7 +459,6 @@ pub async fn start(
         .take(64)
         .map(char::from)
         .collect();
-    let port = state.cast.port.load(Ordering::Relaxed);
     let first = &entries[0];
     let url = media_url(host, port, &ticket, &first.item.id);
     let subtitle_url = subtitles.get(&first.item.id).map(|_| {
@@ -539,7 +618,7 @@ async fn switch_item(
                 .unwrap_or_else(|| "und".into()),
         )
     };
-    let port = cast.port.load(Ordering::Relaxed);
+    let port = cast.media_port.load(Ordering::Relaxed);
     let url = media_url(host, port, ticket, &target.item.id);
     let subtitle_url = subtitle.then(|| {
         format!(
@@ -1013,6 +1092,80 @@ mod tests {
             Duration::from_secs(5),
             Some(Duration::from_secs(5))
         ));
+    }
+
+    #[test]
+    fn main_server_is_reused_only_when_reachable_from_the_lan() {
+        let lan: IpAddr = "192.168.1.5".parse().unwrap();
+        assert!(main_server_reachable(Some("0.0.0.0".parse().unwrap()), lan));
+        assert!(main_server_reachable(Some(lan), lan));
+        assert!(!main_server_reachable(Some("127.0.0.1".parse().unwrap()), lan));
+        assert!(!main_server_reachable(Some("192.168.1.6".parse().unwrap()), lan));
+        assert!(!main_server_reachable(None, lan));
+    }
+
+    #[tokio::test]
+    async fn loopback_server_opens_a_cast_only_listener_until_stop() {
+        use crate::Pairing;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use zeroize::Zeroizing;
+        let folder = std::path::PathBuf::from("cast-listener-test");
+        let state = AppState {
+            folder: Arc::new(folder.clone()),
+            active_folder: Arc::new(RwLock::new(folder)),
+            read_only: false,
+            hide_filenames: false,
+            token: Arc::new("local".into()),
+            launch_code: Default::default(),
+            session_cookie: Default::default(),
+            salt: Arc::new(Zeroizing::new("salt".into())),
+            master_key: Arc::new(RwLock::new(None)),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            playback: Arc::new(RwLock::new(HashMap::new())),
+            probes: Arc::new(RwLock::new(HashMap::new())),
+            pairing: Arc::new(std::sync::Mutex::new(Pairing {
+                enabled: false,
+                code: String::new(),
+                expires: Instant::now(),
+                failures: 0,
+                phone_token: None,
+            })),
+            cast: Arc::new(CastState::new(true)),
+        };
+        // The main server pretends to listen on another loopback address, so
+        // the "LAN" host below cannot reach it and needs its own listener.
+        state
+            .cast
+            .set_main_address("127.0.0.2:4000".parse().unwrap());
+        let host: IpAddr = "127.0.0.1".parse().unwrap();
+        let port = media_port(&state, host).await.unwrap();
+        assert_ne!(port, 4000);
+        assert_eq!(media_port(&state, host).await.unwrap(), port, "listener is reused");
+
+        async fn get(port: u16, path: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            reply
+        }
+        assert!(get(port, "/cast/media?ticket=t&id=i").await.starts_with("HTTP/1.1 401"));
+        assert!(get(port, "/api/status").await.starts_with("HTTP/1.1 404"));
+        assert!(get(port, "/").await.starts_with("HTTP/1.1 404"));
+
+        state.cast.stop().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+        assert!(state.cast.media_listener.lock().await.is_none());
+
+        let reachable = CastState::new(true);
+        reachable.set_main_address("0.0.0.0:4000".parse().unwrap());
+        let shared = AppState { cast: Arc::new(reachable), ..state.clone() };
+        assert_eq!(media_port(&shared, host).await.unwrap(), 4000);
+        assert!(shared.cast.media_listener.lock().await.is_none());
     }
 
     #[tokio::test]

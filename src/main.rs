@@ -74,7 +74,7 @@ struct Cli {
     /// Store files under deterministic hashed names instead of visible original names.
     #[arg(long)]
     hide_filenames: bool,
-    /// Enable phone access and casting on the trusted local network.
+    /// Enable phone access on the trusted local network.
     #[arg(long)]
     phone: bool,
     /// Four-digit one-time phone pairing code (requires --phone).
@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
             failures: 0,
             phone_token: None,
         })),
-        cast: Arc::new(casting::CastState::new(cli.phone)),
+        cast: Arc::new(casting::CastState::new(true)),
     };
     let app = Router::new()
         .route("/login", get(login))
@@ -209,10 +209,7 @@ async fn main() -> Result<()> {
         .await
         .context("failed to bind HTTP server")?;
     let bound = listener.local_addr()?;
-    state
-        .cast
-        .port
-        .store(bound.port(), std::sync::atomic::Ordering::Relaxed);
+    state.cast.set_main_address(bound);
     let local_address = if bound.ip().is_unspecified() {
         std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), bound.port())
     } else {
