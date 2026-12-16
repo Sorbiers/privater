@@ -10,7 +10,7 @@ use clap::{Parser, ValueEnum};
 use glob::glob;
 use image::ImageFormat;
 use privater::container::{self, Metadata};
-use privater::video::{cached_video_previews, probe_video_info};
+use privater::video::{probe_video_info, video_previews};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -75,6 +75,17 @@ fn main() -> Result<()> {
         .filter(|path| path.is_file())
         .collect();
     anyhow::ensure!(!sources.is_empty(), "source mask matched no files");
+    let has_videos = sources
+        .iter()
+        .any(|path| mime_guess::from_path(path).first_or_octet_stream().type_() == "video");
+    if has_videos {
+        if let Some(reason) = privater::video::previews_unavailable_reason() {
+            eprintln!(
+                "warning: videos will be encrypted without previews: {reason}. \
+                 Put ffmpeg.exe and ffprobe.exe next to encrypt_files.exe to enable them"
+            );
+        }
+    }
 
     let mut encrypted_count = 0usize;
     let mut skipped_count = 0usize;
@@ -146,7 +157,8 @@ fn encrypt_one(
         .first_or_octet_stream()
         .to_string();
     let video_previews = if mime.starts_with("video/") {
-        cached_video_previews(source, &std::env::temp_dir().join("privater-video-cache"))
+        // In memory only: no plaintext previews are left on disk.
+        video_previews(source)
     } else {
         None
     };

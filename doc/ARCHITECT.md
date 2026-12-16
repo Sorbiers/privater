@@ -18,7 +18,14 @@ flowchart LR
 
 ## Components
 
-- `src/main.rs`: CLI, HTTP server, authentication, indexing, thumbnails, file operations, text API, and embedded frontend.
+- `src/main.rs`: CLI, startup, routes, and the embedded frontend.
+- `src/state.rs`: shared server state and cached file entries.
+- `src/auth.rs`: session cookie, launch code, bearer tokens, and phone pairing.
+- `src/session.rs`: status, unlock, lock, and refresh.
+- `src/vault.rs`: indexing, file IDs, physical names, decryption helpers, and atomic writes.
+- `src/folders.rs`, `src/files.rs`, `src/text.rs`, `src/playback.rs`: folder, file, text-editing, and video playback/probe handlers.
+- `src/tests.rs`: server tests; `tests/format_compat.rs` keeps older `.enc` fixtures decrypting.
+- `src/video.rs` and `src/mediafoundation.rs`: video previews via Windows Media Foundation with an FFmpeg fallback.
 - `src/container.rs`: container parsing, key derivation, authenticated metadata, and chunk encryption/decryption.
 - `src/bin/encrypt_files.rs` and `decrypt_files.rs`: batch command-line tools.
 - `frontend/src/main.tsx`: gallery, navigation, uploads, downloads, moves, lightbox, and file actions.
@@ -33,16 +40,16 @@ Vite builds `frontend/dist`; `rust-embed` includes those assets in `privater.exe
 - immutable canonical security-root folder;
 - mutable active folder constrained below that root;
 - read-only and filename-hiding options;
-- a random process bearer token;
+- a random process session token and a one-time launch code;
 - the startup salt in zeroizing memory;
 - an optional zeroizing 32-byte master key while unlocked;
 - a session-only map of file IDs to metadata, physical paths, encryption state, and optional thumbnails.
 
-Locking removes the master key and clears the cache. Restarting invalidates the bearer token. No key, verifier, manifest, database, or cache file is written.
+Locking removes the master key and clears the cache. Restarting invalidates every session. No key, verifier, manifest, database, or cache file is written.
 
 ## Authentication and network model
 
-At startup, the server generates a random 64-character token and opens a bootstrap URL containing it. The frontend moves the token to `sessionStorage`, removes it from the visible URL, and sends it as a Bearer credential. Each API handler checks it.
+At startup, the server generates a random 64-character session token and a separate 32-character one-time launch code, and opens `/login?code=…`. The login handler accepts the code once, sets an HttpOnly, SameSite=Strict session cookie, and redirects to `/`, so the address bar and browser history only ever hold a spent code and page scripts cannot read the token. Because cookies ignore ports (another local service on `127.0.0.1` is the same site), cookie-authenticated requests must also carry the `X-Privater` header, which a foreign origin cannot add without a CORS preflight. A Bearer header is still accepted for non-browser clients. Each API handler checks the credential.
 
 The default bind address is loopback. A non-loopback `--address` deliberately exposes the HTTP service to the LAN and produces a warning. TLS, centralized origin/host validation, rate limiting, and a multi-user authorization model are not implemented; LAN mode is therefore restricted to trusted networks.
 
@@ -70,7 +77,7 @@ The application supports one current pre-production container version; legacy fo
 The indexer processes regular files in the active folder except `.privater-*` temporary/backup artifacts:
 
 - `.enc` files are authenticated and indexed from encrypted metadata;
-- ordinary files use filesystem metadata, MIME guessing, direct image thumbnails, and optional FFmpeg video previews cached under `.privater-cache`;
+- ordinary files use filesystem metadata, MIME guessing, direct image thumbnails, and video previews (Windows Media Foundation, FFmpeg fallback) cached under `.privater-cache`;
 - failed `.enc` files remain visible with physical size/name and an error state.
 
 An opaque API ID is SHA-256 of the physical filename. Renaming or toggling encryption changes the ID. Indexing and thumbnail work runs in a bounded Rayon pool of up to four threads. The cache exists only for the session and is rebuilt on unlock, refresh, folder changes, and encryption-state changes.
@@ -97,9 +104,9 @@ Plain saves use same-directory partial/backup replacement. Encrypted saves decry
 
 The React UI provides responsive page and thumbnail sizing, automatic viewport-based page size, debounced filtering, sorting, keyboard selection, upload progress, clickable pagination, refresh status, subfolder selection, batch actions, encrypted badges, and an image lightbox that transitions from thumbnail/loading state to full content.
 
-For video uploads, the browser seeks to 16 evenly distributed frames, draws a 4×4 JPEG contact sheet and representative thumbnail using canvas, and sends both before the original multipart file. Decode or timeout failures are ignored and leave the normal video icon. Encrypted previews live inside authenticated metadata. Ordinary videos use FFmpeg/FFprobe only when both commands are available; their hashed cache files are disposable and invalidated by path, size, or modification time.
+For video uploads, the browser seeks to 16 evenly distributed frames, draws a 4×4 JPEG contact sheet and representative thumbnail using canvas, and sends both before the original multipart file. Decode or timeout failures are ignored and leave the normal video icon. Encrypted previews live inside authenticated metadata. Ordinary videos are decoded in memory by Windows Media Foundation (`src/mediafoundation.rs`), falling back to FFmpeg/FFprobe when both commands are available; their hashed cache files are disposable and invalidated by path, size, or modification time.
 
-Video playback uses a short-lived, file-scoped HttpOnly cookie obtained with the session bearer token. The backend serves bounded byte ranges and authenticates every decrypted container chunk used in a response. Closing the player revokes the playback session; locking clears all playback sessions. Responses are marked no-store. Playback does not intentionally write plaintext video files, although the browser and operating system may retain plaintext in memory, caches, swap, or crash dumps. Uploads use browser-generated previews only and no longer create a temporary plaintext video for FFmpeg.
+Video playback uses a short-lived, file-scoped HttpOnly cookie obtained with the session credential. The backend serves bounded byte ranges and authenticates every decrypted container chunk used in a response. Closing the player revokes the playback session; locking clears all playback sessions. Responses are marked no-store. Playback does not intentionally write plaintext video files, although the browser and operating system may retain plaintext in memory, caches, swap, or crash dumps. Uploads use browser-generated previews only and no longer create a temporary plaintext video for FFmpeg.
 
 MP4Box.js inspects MP4/MOV metadata through authenticated range requests and reads subtitle samples for `tx3g` and `wvtt` tracks. The browser converts those samples into in-memory WebVTT tracks, revokes their object URLs when the player closes, and retains the separate same-name `.vtt` subtitle option. Unsupported embedded formats are reported; fragmented subtitle tracks are not yet supported.
 

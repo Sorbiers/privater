@@ -1,6 +1,8 @@
 # Privater
 
-Privater 3.1.0 is a local-first file gallery launched from a command line. It displays ordinary files and self-contained encrypted `.enc` containers in one browser interface, with image and video previews, pagination, filtering, uploads, downloads, deletion, moves, encryption/decryption, and text editing.
+Privater 3.2.0 is a local-first file gallery launched from a command line. It displays ordinary files and self-contained encrypted `.enc` containers in one browser interface, with image and video previews, pagination, filtering, uploads, downloads, deletion, moves, encryption/decryption, and text editing.
+
+![Privater overview: an encrypted folder and files to protect feed Privater on a Windows PC, which shows them on this PC, a phone, or a TV through Chromecast. A lost passphrase cannot be recovered.](doc/img/privater-overview.svg)
 
 > Privater is a personal privacy tool, not an independently audited cryptographic product. Keep backups. A forgotten passphrase or salt cannot be recovered.
 
@@ -17,7 +19,7 @@ Privater 3.1.0 is a local-first file gallery launched from a command line. It di
 - Markdown source/live preview and UTF-8 editing for Markdown, JSON, TOML, and text files
 - JSON validation in the browser and backend
 - Video gallery thumbnails and 4×4 contact sheets, generated in-browser during upload
-- Optional FFmpeg/FFprobe previews for ordinary videos and batch CLI encryption
+- Video previews for ordinary videos and batch CLI encryption through built-in Windows Media Foundation, with optional FFmpeg/FFprobe as a fallback
 - In-browser video playback with authenticated, seekable decryption
 - PDF first-page thumbnails and in-browser preview with page navigation and zoom
 - Embedded 3MF thumbnails for plain and encrypted files
@@ -67,7 +69,7 @@ To use a phone and Chromecast, run `privater.exe "<vault-folder>" --salt "<salt>
 
 Phone pairing, browsing, and Cast media use HTTP on the LAN. The pairing code, phone session credential, filenames, decrypted media, and subtitles may be observed by network participants. Use only a trusted home network. Cast media access uses a random, expiring ticket scoped to the chosen device IP and selected files; stopping Cast or locking the vault revokes it. Device identity is not independently verified, so a hostile LAN device could impersonate a Chromecast. No plaintext media files are intentionally created for casting. Device and browser codec support varies, and Chromecast may need internet access to load its default receiver.
 
-Video preview generation is optional. Web uploads use browser video decoding and silently fall back to a video icon for unsupported codecs. If `ffmpeg` and `ffprobe` are available in `PATH`, ordinary videos and `encrypt_files` also receive previews. Ordinary-file previews are disposable under `.privater-cache`; encrypted previews are embedded and authenticated in the `.enc` metadata.
+Video preview generation is optional. Web uploads use browser video decoding and silently fall back to a video icon for unsupported codecs. Ordinary videos and `encrypt_files` get previews, frame size, and duration from Windows Media Foundation, the same built-in codecs Explorer uses; frames are decoded in memory and the Windows thumbnail cache is not used. Formats Windows cannot decode (for example some MKV, or HEVC/VP9/AV1 without the Store codec extensions) fall back to `ffmpeg.exe` and `ffprobe.exe` found next to the executable (directly, in `ffmpeg\`, or in `ffmpeg\bin\`) or in `PATH`. On Windows N/KN editions without the Media Feature Pack only the FFmpeg fallback is available. Ordinary-file previews are disposable under `.privater-cache`; encrypted previews are embedded and authenticated in the `.enc` metadata.
 
 Video playback decrypts requested chunks in memory without creating a plaintext video file. Browser codec support varies. Browser and operating-system caches, swap, and crash dumps remain outside Privater's control. Upload preview generation does not write a plaintext video file; previews may be unavailable if browser decoding fails.
 
@@ -83,7 +85,7 @@ See [CLI documentation](doc/CLI.md), [API documentation](doc/API.md), and [archi
 
 - The default loopback mode is intended for one trusted computer.
 - LAN mode uses HTTP and should only be used on a trusted network.
-- The bearer token is generated for each process and kept in browser session storage.
+- The session token is generated for each process and kept in an HttpOnly cookie; the launch URL carries only a one-time code.
 - Decrypted previews and downloads can be exposed to the browser, operating system, antivirus software, backups, or malware while the app is unlocked.
 - Several large-file paths buffer complete files in memory.
 - The container design has not received an independent cryptographic audit.

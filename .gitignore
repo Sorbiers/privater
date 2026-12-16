@@ -12,3 +12,5 @@
 *.enc
 **/.privater-cache/
 !.gitkeep
+!/tests/fixtures/**/*.enc
+/site/

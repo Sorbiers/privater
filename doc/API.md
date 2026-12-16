@@ -4,19 +4,25 @@ This documents Privater 3.0.0. The API is process-local and not versioned for th
 
 ## Authentication
 
-The CLI generates a random bearer token and bootstraps the embedded frontend with `/?token=<session-token>`. Protected requests use:
+The CLI generates a random session token and a separate one-time launch code, and opens `/login?code=<launch-code>`. `GET /login` accepts the code once, sets the session cookie, and redirects to `/`:
 
 ```http
-Authorization: Bearer <session-token>
+Set-Cookie: privater_session_<port>=<session-token>; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800
 ```
 
-The frontend stores it in `sessionStorage`. Restarting the process invalidates it. Missing or incorrect credentials return `401`. Decrypted responses use `Cache-Control: no-store`.
+The cookie name includes the port so several instances on `127.0.0.1` do not overwrite each other. Cookie-authenticated requests must also send the anti-forgery header below; another origin cannot add it without a CORS preflight, which Privater never grants:
+
+```http
+X-Privater: 1
+```
+
+Clients other than the web app may instead send `Authorization: Bearer <session-token>`. Phone pairing (`POST /api/pair`) answers `204` and sets the same cookie with the phone's own session token, which cannot unlock the vault. Restarting the process invalidates all sessions. Missing or incorrect credentials return `401`. Decrypted responses use `Cache-Control: no-store`.
 
 ## Common status codes
 
 - `204`: operation completed with no response body.
 - `400`: invalid input, unsupported UTF-8/text request, or invalid JSON.
-- `401`: missing/invalid bearer token.
+- `401`: missing/invalid session cookie, `X-Privater` header, or bearer token.
 - `403`: modification attempted in read-only mode.
 - `404`: unknown file or route.
 - `409`: destination collision or invalid current state.

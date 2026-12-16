@@ -20,26 +20,22 @@ type UploadCandidate = { file: File; directory: string };
 type FilenameDecision = "encrypt" | "visible" | "cancel";
 type FilenamePrompt = { resolve: (decision: FilenameDecision) => void };
 
-const launch = new URLSearchParams(location.search);
-const incomingToken = launch.get("token");
 const isLocalBrowser = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
-const localTokenKey = "privater-local-token";
-if (incomingToken) {
-  sessionStorage.setItem("privater-token", incomingToken);
-  if (isLocalBrowser) localStorage.setItem(localTokenKey, incomingToken);
-  history.replaceState(null, "", location.pathname);
-}
-const token = incomingToken ?? (isLocalBrowser ? localStorage.getItem(localTokenKey) : null) ?? sessionStorage.getItem("privater-token") ?? "";
+// The session lives in an HttpOnly cookie set by /login or phone pairing.
+// Drop tokens that older versions kept in web storage.
+localStorage.removeItem("privater-local-token");
+sessionStorage.removeItem("privater-token");
+
+/** Sent with every API request; the server rejects cookie sessions without it (anti-forgery). */
+const sessionHeaders = { "X-Privater": "1" } as const;
+
+class NotSignedIn extends Error {}
 
 async function api(path: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(path, { ...init, headers, cache: "no-store" });
-  if (response.status === 401 && path === "/api/status") {
-    sessionStorage.removeItem("privater-token");
-    if (isLocalBrowser && localStorage.getItem(localTokenKey) === token) localStorage.removeItem(localTokenKey);
-    location.reload();
-  }
+  for (const [name, value] of Object.entries(sessionHeaders)) headers.set(name, value);
+  const response = await fetch(path, { ...init, headers, cache: "no-store", credentials: "same-origin" });
+  if (response.status === 401 && path === "/api/status") throw new NotSignedIn();
   if (!response.ok) throw new Error((await response.text()) || `Request failed (${response.status})`);
   return response;
 }
@@ -51,6 +47,7 @@ const isTyping = (target: EventTarget | null) => target instanceof HTMLInputElem
 
 function App() {
   const [status, setStatus] = useState<Status | null>(null);
+  const [signedOut, setSignedOut] = useState(false);
   const [passphrase, setPassphrase] = useState("");
   const [showPassphrase, setShowPassphrase] = useState(false);
   const [pageData, setPageData] = useState<Page>({ items: [], page: 1, pageSize: 40, total: 0 });
@@ -90,7 +87,10 @@ function App() {
   const gridRef = useRef<HTMLElement>(null);
   const loadGeneration = useRef(0);
 
-  const loadStatus = useCallback(async () => setStatus(await (await api("/api/status")).json()), []);
+  const loadStatus = useCallback(async () => {
+    try { setStatus(await (await api("/api/status")).json()); }
+    catch (reason) { if (reason instanceof NotSignedIn) setSignedOut(true); else throw reason; }
+  }, []);
   const loadFiles = useCallback(async () => {
     const generation = ++loadGeneration.current;
     const started = performance.now();
@@ -109,7 +109,7 @@ function App() {
     }
   }, [page, sort, query, pageSizeMode, autoPageSize]);
 
-  useEffect(() => { if (token) loadStatus().catch((e: Error) => setError(e.message)); }, [loadStatus]);
+  useEffect(() => { loadStatus().catch((e: Error) => setError(e.message)); }, [loadStatus]);
   useEffect(() => { if (status && !status.locked) loadFiles().catch((e: Error) => setError(e.message)); }, [status, loadFiles]);
   useEffect(() => { if (status) document.title = `${status.vaultName} - Privater`; }, [status]);
   useEffect(() => {
@@ -423,7 +423,7 @@ function App() {
 
   const fileMenu = (item: Item, preview = false) => <details key={item.id} className={`file-menu${preview ? " lightbox-menu" : ""}`} onToggle={(event) => { const menu = event.currentTarget; if (preview || !menu.open) return; const panel = menu.querySelector<HTMLDivElement>(":scope > div"); if (!panel) return; panel.style.maxHeight = ""; menu.classList.remove("open-above"); const rect = menu.getBoundingClientRect(); const below = Math.max(0, window.innerHeight - rect.bottom - 14); const above = Math.max(0, rect.top - 14); const openAbove = panel.scrollHeight > below && above > below; menu.classList.toggle("open-above", openAbove); panel.style.maxHeight = `${openAbove ? above : below}px`; }} onClick={(event) => event.stopPropagation()}><summary title={`Actions for ${item.filename}`} aria-label={`Actions for ${item.filename}`}>⋮</summary><div onClick={(event) => { if ((event.target as HTMLElement).closest("button")) event.currentTarget.parentElement?.removeAttribute("open"); }}>{isPdf(item) && <button disabled={item.decryptionFailed} onClick={() => setPdfItem(item)}>Preview PDF</button>}{item.mime.startsWith("audio/") && <button disabled={item.decryptionFailed} onClick={() => setAudioItem(item)}>Play</button>}{item.mime.startsWith("video/") && <button disabled={item.decryptionFailed} onClick={() => void openVideo(item)}>Play video</button>}{status?.castEnabled && /^(image|video|audio)\//.test(item.mime) && <button disabled={item.decryptionFailed} onClick={() => setCastItems([item])}>Cast...</button>}{isEditableText(item.filename) && <button disabled={item.decryptionFailed} onClick={() => openText(item)}>{status?.readOnly ? "View" : "Edit"}</button>}<button disabled={item.decryptionFailed} onClick={() => openBlob(`/api/files/${item.id}/download`, item.filename)}>Download</button>{/\.(png|mp4)$/i.test(item.filename) && <><button disabled={item.decryptionFailed} onClick={() => extractComfy(item, "workflow")}>Extract workflow</button><button disabled={item.decryptionFailed} onClick={() => extractComfy(item, "prompt")}>Extract prompt</button></>}<button disabled={status?.readOnly || item.decryptionFailed || busy} onClick={() => { if (preview) setLightbox(null); void transformFile(item); }}>{item.encrypted ? "Decrypt" : "Encrypt"}</button><button disabled={status?.readOnly} onClick={() => { if (preview) setLightbox(null); openMoveFolders([item.id]); }}>Move to…</button></div></details>;
 
-  if (!token) return isLocalBrowser ? <LocalSession /> : <PairPhone />;
+  if (signedOut) return isLocalBrowser ? <LocalSession /> : <PairPhone />;
   if (!status) return <main><section className="unlock-card"><h1>Connecting…</h1>{error && <p className="error" role="alert">{error}</p>}</section></main>;
   if (status?.locked && !status.canUnlock) return <main><section className="unlock-card"><div className="mark">P</div><h1>Vault locked</h1><p>Unlock the vault on your laptop, then refresh this page.</p><button onClick={() => void loadStatus()}>Refresh</button>{error && <p className="error">{error}</p>}</section></main>;
   if (!status || status.locked) return <main><section className="unlock-card" aria-labelledby="title"><div className="mark">P</div><p className="eyebrow">LOCAL ENCRYPTED GALLERY</p><h1 id="title">Unlock {status?.vaultName ?? "your vault"}</h1><p className="description">Your passphrase is never stored and cannot be recovered.</p><form onSubmit={(event) => { event.preventDefault(); unlock(); }}><label htmlFor="passphrase">Passphrase</label><div className="password-field"><input id="passphrase" type={showPassphrase ? "text" : "password"} autoFocus value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /><button type="button" className="eye" title={showPassphrase ? "Hide passphrase" : "Show passphrase"} aria-label={showPassphrase ? "Hide passphrase" : "Show passphrase"} onClick={() => setShowPassphrase(!showPassphrase)}>{showPassphrase ? "◉" : "◎"}</button></div><button disabled={busy || !passphrase}>{busy ? "Unlocking..." : "Unlock vault"}</button></form>{error && <p className="error">{error}</p>}</section></main>;
@@ -437,7 +437,7 @@ function App() {
       return <article key={item.id} data-index={index} className={`${selected.has(item.id) ? "selected" : ""} ${cursor === index ? "cursor" : ""}`} onClick={() => setCursor(index)}>
         {item.encrypted && <span className="encrypted-badge" title="Encrypted file" aria-label="Encrypted file">&#128274;</span>}
         {!item.decryptionFailed && <FileTypeBadge item={item} />}
-        {item.decryptionFailed ? <div className="preview non-image decrypt-failed" title="Decryption failed: wrong passphrase or salt, unsupported format, or damaged file"><span className="failed-file-icon" aria-label="Decryption failed">!</span></div> : is3mf(item) ? <div className="preview non-image"><ModelThumbnail item={item} /></div> : isPdf(item) ? <button className="preview non-image" title={`Preview ${item.filename}`} onClick={() => setPdfItem(item)}><PdfThumbnail item={item} token={token} /></button> : item.mime.startsWith("video/") && !item.hasContactSheet ? <button className="preview non-image" onClick={() => void openVideo(item)}><span className="file-icon">PLAY VIDEO</span></button> : item.mime.startsWith("image/") || item.hasContactSheet ? <button className="preview" title={`Open ${item.filename}`} onClick={() => setLightbox(visualIndex)}>{item.hasThumbnail ? <AuthImage src={`/api/files/${item.id}/thumbnail`} alt="" /> : <span className="file-icon">{item.mime.startsWith("video/") ? "VIDEO" : "IMAGE"}</span>}</button> : item.mime.startsWith("audio/") ? <button className="preview non-image audio-preview" title={`Play ${item.filename}`} onClick={() => setAudioItem(item)}><span className="audio-icon" aria-hidden="true">♪</span><span>Play audio</span></button> : isEditableText(item.filename) ? <button className="preview non-image" title={`Open ${item.filename}`} onClick={() => openText(item)}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase()}</span></button> : <div className="preview non-image" aria-label={`${item.filename}, use the download button to download`}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase() || "FILE"}</span></div>}
+        {item.decryptionFailed ? <div className="preview non-image decrypt-failed" title="Decryption failed: wrong passphrase or salt, unsupported format, or damaged file"><span className="failed-file-icon" aria-label="Decryption failed">!</span></div> : is3mf(item) ? <div className="preview non-image"><ModelThumbnail item={item} /></div> : isPdf(item) ? <button className="preview non-image" title={`Preview ${item.filename}`} onClick={() => setPdfItem(item)}><PdfThumbnail item={item} /></button> : item.mime.startsWith("video/") && !item.hasContactSheet ? <button className="preview non-image" onClick={() => void openVideo(item)}><span className="file-icon">PLAY VIDEO</span></button> : item.mime.startsWith("image/") || item.hasContactSheet ? <button className="preview" title={`Open ${item.filename}`} onClick={() => setLightbox(visualIndex)}>{item.hasThumbnail ? <AuthImage src={`/api/files/${item.id}/thumbnail`} alt="" /> : <span className="file-icon">{item.mime.startsWith("video/") ? "VIDEO" : "IMAGE"}</span>}</button> : item.mime.startsWith("audio/") ? <button className="preview non-image audio-preview" title={`Play ${item.filename}`} onClick={() => setAudioItem(item)}><span className="audio-icon" aria-hidden="true">♪</span><span>Play audio</span></button> : isEditableText(item.filename) ? <button className="preview non-image" title={`Open ${item.filename}`} onClick={() => openText(item)}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase()}</span></button> : <div className="preview non-image" aria-label={`${item.filename}, use the download button to download`}><span className="file-icon">{item.filename.split(".").pop()?.slice(0, 4).toUpperCase() || "FILE"}</span></div>}
         <div className="meta"><input aria-label={`Select ${item.filename}`} type="checkbox" checked={selected.has(item.id)} onChange={() => toggle(item.id)} /><div><strong title={item.filename === item.storageFilename ? item.filename : `${item.filename} (${item.storageFilename})`}>{item.filename}</strong><small>{item.decryptionFailed ? "Decryption failed" : <>{formatSize(item.size)}{item.mime.startsWith("video/") && <VideoDuration item={item} />}{item.video && ` · ${item.video.width}×${item.video.height}`}</>}</small></div>{fileMenu(item)}</div>
       </article>;
     })}</section>}
@@ -447,7 +447,7 @@ function App() {
     {dragging && <div className="drop" onDragOver={(event) => event.preventDefault()} onDragLeave={() => setDragging(false)} onDrop={(event: DragEvent) => { event.preventDefault(); void handleDrop(event.dataTransfer); }}><div><strong>Drop files or folders to encrypt</strong><span>Folder structure is preserved · plaintext is never stored in the vault</span></div></div>}
     {lightbox !== null && visuals[lightbox] && <div className="lightbox" role="dialog" aria-modal="true" aria-label={visuals[lightbox].filename}>{fileMenu(visuals[lightbox], true)}{error && <p className="banner error lightbox-error" role="alert">{error}</p>}<button className="close" onClick={() => setLightbox(null)}>×</button><button className="nav prev" onClick={() => setLightbox((lightbox - 1 + visuals.length) % visuals.length)}>‹</button><LightboxImage key={visuals[lightbox].id} item={visuals[lightbox]} /><button className="nav next" onClick={() => setLightbox((lightbox + 1) % visuals.length)}>›</button><p>{visuals[lightbox].filename} ({visuals[lightbox].storageFilename})</p></div>}
     {audioItem && <AudioPlayer key={audioItem.id} item={audioItem} onClose={() => setAudioItem(null)} onCast={status.castEnabled ? () => setCastItems([audioItem]) : undefined} />}
-    {pdfItem && <PdfViewer key={pdfItem.id} item={pdfItem} token={token} onClose={() => setPdfItem(null)} />}
+    {pdfItem && <PdfViewer key={pdfItem.id} item={pdfItem} onClose={() => setPdfItem(null)} />}
     {videoItem && <VideoPlayer key={videoItem.id} item={videoItem} onClose={closeVideo} onCast={status.castEnabled ? () => setCastItems([videoItem]) : undefined} />}
     {castItems !== null && <CastDialog items={castItems} initialActive={castActive} onStarted={() => { document.querySelector<HTMLVideoElement>(".video-player-dialog video")?.pause(); document.querySelector<HTMLAudioElement>(".audio-player-dialog audio")?.pause(); }} onClose={() => { setCastItems(null); setCastActive(false); }} />}
     {extractedPrompt !== null && <div className="modal-backdrop"><section className="folder-title-dialog prompt-dialog" role="dialog" aria-modal="true" aria-labelledby="extracted-prompt-title"><h2 id="extracted-prompt-title">Positive prompt</h2><textarea aria-label="Positive prompt" readOnly value={extractedPrompt.text} rows={8} /><dl className="prompt-settings">{extractedPrompt.settings.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><div className="dialog-actions"><button onClick={() => setExtractedPrompt(null)}>Close</button><button className="primary" onClick={() => { void navigator.clipboard.writeText(extractedPrompt.text).then(() => setPromptCopied(true)).catch(() => setError("Could not copy to the clipboard; select and copy the text manually.")); }}>{promptCopied ? "Copied" : "Copy"}</button></div></section></div>}
@@ -623,7 +623,7 @@ function uploadWithProgress(body: FormData, policy: ConflictPolicy, filename: st
     if (destination) search.set("destination", destination);
     if (hideFilenames !== undefined) search.set("hide_filenames", String(hideFilenames));
     request.open("POST", `/api/files?${search}`);
-    request.setRequestHeader("Authorization", `Bearer ${token}`);
+    for (const [name, value] of Object.entries(sessionHeaders)) request.setRequestHeader(name, value);
     request.upload.onprogress = (event) => { if (event.lengthComputable) onProgress(Math.round(event.loaded / event.total * 100)); };
     request.onerror = () => reject(new Error(`Upload connection failed while sending ${filename}`));
     request.onabort = () => reject(new Error(`Upload was interrupted while sending ${filename}`));
@@ -738,7 +738,7 @@ function AuthImage({ src, alt }: { src: string; alt: string }) {
 }
 
 function LocalSession() {
-  return <main><section className="unlock-card"><div className="mark">P</div><h1>Open Privater</h1><p>This browser tab does not have a local session. Open the full Privater address printed in the terminal, or restart Privater to open a new local session.</p></section></main>;
+  return <main><section className="unlock-card"><div className="mark">P</div><h1>Open Privater</h1><p>This browser does not have a local session. Open the Privater address printed in the terminal (it works once), or restart Privater to get a new one.</p></section></main>;
 }
 
 function PairPhone() {
@@ -750,8 +750,7 @@ function PairPhone() {
     try {
       const response = await fetch("/api/pair", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }), cache: "no-store" });
       if (!response.ok) throw new Error((await response.text()) || "Pairing failed");
-      const result = await response.json() as { token: string };
-      sessionStorage.setItem("privater-token", result.token); location.reload();
+      location.reload();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Pairing failed"); }
     finally { setBusy(false); }
   };
@@ -793,12 +792,12 @@ function CastDialog({ items, initialActive, onStarted, onClose }: { items: Item[
     setLoadingSubtitles(true);
     void (async () => {
       try {
-        const response = await fetch(`/api/files/${first.id}/subtitles`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: controller.signal });
+        const response = await fetch(`/api/files/${first.id}/subtitles`, { headers: sessionHeaders, cache: "no-store", signal: controller.signal });
         if (response.ok) setSidecar(true);
         else if (response.status !== 404) setSubtitleNotice("The matching subtitle file could not be read.");
         if (/\.(mp4|m4v|mov)$/i.test(first.filename) || ["video/mp4", "video/quicktime"].includes(first.mime)) {
           const { extractEmbeddedSubtitles } = await import("./embedded-subtitles");
-          const result = await extractEmbeddedSubtitles(`/api/files/${first.id}/cast-probe`, first.size, controller.signal, `Bearer ${token}`);
+          const result = await extractEmbeddedSubtitles(`/api/files/${first.id}/cast-probe`, first.size, controller.signal);
           if (!controller.signal.aborted) setSubtitleTracks(result.tracks);
           if (!controller.signal.aborted && result.unsupported) setSubtitleNotice("Some embedded subtitle tracks use unsupported formats.");
         }
@@ -816,10 +815,10 @@ function CastDialog({ items, initialActive, onStarted, onClose }: { items: Item[
       let total = 0;
       for (const item of items.filter((value) => value.mime.startsWith("video/"))) {
         try {
-          const side = await fetch(`/api/files/${item.id}/subtitles`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: controller.signal });
+          const side = await fetch(`/api/files/${item.id}/subtitles`, { headers: sessionHeaders, cache: "no-store", signal: controller.signal });
           if (side.ok || !/\.(mp4|m4v|mov)$/i.test(item.filename) && !["video/mp4", "video/quicktime"].includes(item.mime)) continue;
           const { extractEmbeddedSubtitles } = await import("./embedded-subtitles");
-          const result = await extractEmbeddedSubtitles(`/api/files/${item.id}/cast-probe`, item.size, controller.signal, `Bearer ${token}`);
+          const result = await extractEmbeddedSubtitles(`/api/files/${item.id}/cast-probe`, item.size, controller.signal);
           const track = result.tracks[0];
           if (track) { total += new TextEncoder().encode(track.vtt).length; if (total <= 4 * 1024 * 1024) subtitles[item.id] = { text: track.vtt, language: track.language }; else setSubtitleNotice("Some embedded subtitles exceed the queue size limit."); }
         } catch { if (!controller.signal.aborted) setSubtitleNotice("Could not inspect subtitles for some queued videos."); }
@@ -890,7 +889,7 @@ function VideoPlayer({ item, onClose, onCast }: { item: Item; onClose: () => voi
     setSubtitleUrl(""); setSubtitleError(""); setSidecarChecked(false); subtitleChoiceMade.current = false;
     void (async () => {
       try {
-        const response = await fetch(`/api/files/${item.id}/subtitles`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: controller.signal });
+        const response = await fetch(`/api/files/${item.id}/subtitles`, { headers: sessionHeaders, cache: "no-store", signal: controller.signal });
         if (response.status === 404) return;
         if (!response.ok) throw new Error((await response.text()) || "Subtitle loading failed");
         const text = await response.text();

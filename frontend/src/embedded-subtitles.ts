@@ -59,7 +59,7 @@ function cueIntervals(sample: Sample, track: Track): [number, number][] {
 }
 
 /** Read only MP4 metadata and subtitle samples from the authenticated player endpoint. */
-export async function extractEmbeddedSubtitles(url: string, size: number, signal: AbortSignal, authorization?: string): Promise<{ tracks: EmbeddedSubtitle[]; unsupported: number }> {
+export async function extractEmbeddedSubtitles(url: string, size: number, signal: AbortSignal): Promise<{ tracks: EmbeddedSubtitle[]; unsupported: number }> {
   if (!Number.isSafeInteger(size) || size <= 0) throw new Error("Invalid video size");
   const cache = new Map<number, Uint8Array>();
   const block = async (index: number): Promise<Uint8Array> => {
@@ -67,8 +67,7 @@ export async function extractEmbeddedSubtitles(url: string, size: number, signal
     if (existing) { cache.delete(index); cache.set(index, existing); return existing; }
     const start = index * BLOCK;
     const end = Math.min(size - 1, start + BLOCK - 1);
-    const headers = new Headers({ Range: `bytes=${start}-${end}` });
-    if (authorization) headers.set("Authorization", authorization);
+    const headers = new Headers({ Range: `bytes=${start}-${end}`, "X-Privater": "1" });
     const response = await fetch(url, { headers, credentials: "same-origin", cache: "no-store", signal });
     if (response.status !== 206 || response.headers.get("Content-Range") !== `bytes ${start}-${end}/${size}`) throw new Error("Video range request failed");
     const bytes = new Uint8Array(await response.arrayBuffer());

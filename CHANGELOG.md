@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.2.0 — 2026-12-16
+
+### Added
+
+- Phone access on the trusted local network with a one-time pairing code (`--phone`).
+- Chromecast casting of photos and videos, with embedded subtitles.
+- PDF and 3MF thumbnails, and an in-app PDF viewer.
+- Video previews through built-in Windows Media Foundation, with no FFmpeg needed; FFmpeg next to the executable or in `PATH` stays as a fallback.
+- Format compatibility tests with fixed version-1 `.enc` fixtures.
+
+### Changed
+
+- Sign-in now uses a one-time launch link exchanged for an HttpOnly cookie; the session token no longer appears in URLs or browser storage.
+- Executables are statically linked and no longer need the Visual C++ runtime.
+- `encrypt_files` builds video previews in memory and no longer writes them to `%TEMP%`.
+- Missing preview tools are reported once instead of failing silently.
+
+### Fixed
+
+- Thumbnails overflowing their card frames while scrolling on phones.
+- Media Foundation previews failing for paths in `\\?\` form.
+
 ## 3.1.0 — 2026-09-05
 
 ### Added

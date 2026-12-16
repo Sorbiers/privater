@@ -1,6 +1,6 @@
 [package]
 name = "privater"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 
 [dependencies]
@@ -37,3 +37,13 @@ percent-encoding = "2"
 lto = true
 codegen-units = 1
 strip = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Variant",
+] }

@@ -1073,6 +1073,8 @@ mod tests {
             read_only: false,
             hide_filenames: false,
             token: Arc::new("local".into()),
+            launch_code: Default::default(),
+            session_cookie: Default::default(),
             salt: Arc::new(Zeroizing::new("salt".into())),
             master_key: Arc::new(RwLock::new(Some(root))),
             cache: Arc::new(RwLock::new(HashMap::new())),

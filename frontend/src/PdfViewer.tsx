@@ -41,7 +41,7 @@ async function thumbnailSlot(): Promise<() => void> {
   return () => { const next = thumbnailQueue.shift(); if (next) next(); else thumbnailActive--; };
 }
 
-export function PdfThumbnail({ item, token }: { item: PdfItem; token: string }) {
+export function PdfThumbnail({ item }: { item: PdfItem }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [url, setUrl] = useState("");
   useEffect(() => {
@@ -54,7 +54,7 @@ export function PdfThumbnail({ item, token }: { item: PdfItem; token: string }) 
         const release = await thumbnailSlot();
         try {
           if (controller.signal.aborted) return;
-          const response = await fetch(`/api/files/${item.id}/${item.hasThumbnail ? "thumbnail" : "content"}`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: controller.signal });
+          const response = await fetch(`/api/files/${item.id}/${item.hasThumbnail ? "thumbnail" : "content"}`, { headers: { "X-Privater": "1" }, cache: "no-store", signal: controller.signal });
           if (!response.ok) throw new Error("PDF thumbnail unavailable");
           const blob = item.hasThumbnail ? await response.blob() : await pdfThumbnail(new Uint8Array(await response.arrayBuffer()));
           if (!controller.signal.aborted) { object = URL.createObjectURL(blob); setUrl(object); }
@@ -64,11 +64,11 @@ export function PdfThumbnail({ item, token }: { item: PdfItem; token: string }) 
     }, { rootMargin: "100px" });
     if (ref.current) observer.observe(ref.current);
     return () => { controller.abort(); observer.disconnect(); if (object) URL.revokeObjectURL(object); };
-  }, [item.id, item.hasThumbnail, token]);
+  }, [item.id, item.hasThumbnail]);
   return <span ref={ref} className="pdf-thumbnail">{url ? <img src={url} alt="" /> : <span className="file-icon">PDF</span>}</span>;
 }
 
-export function PdfViewer({ item, token, onClose }: { item: PdfItem; token: string; onClose: () => void }) {
+export function PdfViewer({ item, onClose }: { item: PdfItem; onClose: () => void }) {
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null);
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(1);
@@ -80,7 +80,7 @@ export function PdfViewer({ item, token, onClose }: { item: PdfItem; token: stri
     let task: PDFDocumentLoadingTask | null = null;
     void (async () => {
       try {
-        const response = await fetch(`/api/files/${item.id}/content`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: controller.signal });
+        const response = await fetch(`/api/files/${item.id}/content`, { headers: { "X-Privater": "1" }, cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error("Could not load this PDF.");
         task = await openPdf(new Uint8Array(await response.arrayBuffer()));
         if (controller.signal.aborted) { await task.destroy(); return; }
@@ -91,7 +91,7 @@ export function PdfViewer({ item, token, onClose }: { item: PdfItem; token: stri
       }
     })();
     return () => { controller.abort(); if (task) void task.destroy(); };
-  }, [item.id, token]);
+  }, [item.id]);
   useEffect(() => {
     if (!document || !canvas.current) return;
     let cancelled = false;
