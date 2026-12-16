@@ -1,6 +1,6 @@
 # Privater
 
-Privater 3.2.0 is a local-first file gallery launched from a command line. It displays ordinary files and self-contained encrypted `.enc` containers in one browser interface, with image and video previews, pagination, filtering, uploads, downloads, deletion, moves, encryption/decryption, and text editing.
+Privater 3.2.1 is a local-first file gallery launched from a command line. It displays ordinary files and self-contained encrypted `.enc` containers in one browser interface, with image and video previews, pagination, filtering, uploads, downloads, deletion, moves, encryption/decryption, and text editing.
 
 **Website:** [docsbreeze.com](https://docsbreeze.com) · **Download:** [latest release](https://github.com/Sorbiers/privater/releases/latest) · **Questions:** [Discussions](https://github.com/Sorbiers/privater/discussions)
 

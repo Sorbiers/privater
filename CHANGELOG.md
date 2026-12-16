@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.2.1 — 2026-12-16
+
+### Fixed
+
+- Chromecast casting no longer requires `--phone`. When Privater listens on loopback only, starting Cast opens a temporary listener on the LAN address that serves only the ticketed cast media and subtitles; stopping Cast or locking the vault closes it.
+
 ## 3.2.0 — 2026-12-16
 
 ### Added
